@@ -9,6 +9,8 @@
       "default_privacy_page": null,
       "default_terms_page": null,
       "default_warehouse": null,
+      "footer_copyright": null,
+      "footer_menu": null,
       "store_domain": "storefront.example",
       "store_logo": null,
       "store_name": "Example Store"

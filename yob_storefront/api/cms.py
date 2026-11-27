@@ -47,6 +47,18 @@ def get_config(auth_context=None):
             "default_price_list": settings.get("default_price_list"),
             "default_terms_page": settings.get("default_terms_page"),
             "default_privacy_page": settings.get("default_privacy_page"),
+            # Phase 35A, both optional and both blank on an unconfigured site.
+            # `footer_copyright` is returned EXACTLY as typed -- a `{year}`
+            # token is the storefront's to resolve, not the server's, so no
+            # formatting happens here.
+            "footer_copyright": settings.get("footer_copyright") or None,
+            # The Menu DocType autonames on `menu_key`, so the stored Link value
+            # IS the public key `cms.get_menu` takes. The footer therefore needs
+            # no menu API of its own: this names which menu to ask for, and
+            # publishing stays the existing resolver's decision -- a disabled or
+            # deleted menu answers `menu_not_found` there and the storefront
+            # renders no footer menu.
+            "footer_menu": settings.get("footer_menu") or None,
             "allow_guest_purchase": settings.get("allow_guest_purchase"),
             "allowed_payment_modes": [
                 {"mode_of_payment": row.get("mode_of_payment")}
@@ -139,6 +151,57 @@ def get_page(slug=None, auth_context=None):
 
     except Exception:
         return server_error("Get Page Error", "Failed to load the page")
+
+
+# ---------------- PUBLIC PAGES ----------------
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])
+@yob_api
+def get_public_page(slug=None):
+    """A published storefront page for an UNAUTHENTICATED visitor (Phase 35A).
+
+    WHY A SECOND ENDPOINT, AND NOT `get_page`
+    -----------------------------------------
+    `get_page` is gated by `require_application(STOREFRONT_APP,
+    profile_doctype="Customer")` -- it answers for a signed-in buyer and prices
+    Product Grids for them. Privacy Policy and Terms & Conditions must be
+    readable by somebody who has never logged in, which that endpoint cannot do
+    and must not be weakened to do. So the authenticated contract is untouched
+    and this one is deliberately narrower in every direction:
+
+    * no application access, no Customer, no `auth_context`;
+    * published pages only, exactly as before -- an unpublished page and an
+      unknown slug are one answer, `page_not_found`, so a Guest cannot use the
+      difference to discover which drafts exist;
+    * customer-scoped blocks are dropped by type before projection;
+    * the projection is an explicit DTO (`slug`, `title`, `meta_title`,
+      `meta_description`, `blocks`) built by `content_service`, never a
+      `doc.as_dict()`, so no Desk metadata, owner, timestamp or docname leaves.
+
+    Guest gains NO DocType permission from this. The server reads the page on
+    the caller's behalf and hands back a projection, which is the same boundary
+    the public payment page uses.
+    """
+
+    if not slug:
+        return error_response(
+            VALIDATION_FAILED, "Page slug is required.", field="slug",
+            status_code=HTTP_UNPROCESSABLE)
+
+    try:
+        from yob_storefront.services.content_service import public_page
+
+        page = public_page(slug)
+
+        if not page:
+            return error_response(
+                PAGE_NOT_FOUND, "Page not found.", field="slug",
+                status_code=HTTP_NOT_FOUND)
+
+        return success_response(page, notice="Page loaded")
+
+    except Exception:
+        return server_error("Get Public Page Error", "Failed to load the page")
 
 
 # ---------------- SYSTEM ROUTE CONTENT ----------------

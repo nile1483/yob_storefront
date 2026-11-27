@@ -23,6 +23,10 @@
   "default_terms_page",
   "column_break_nabl",
   "default_privacy_page",
+  "footer_section",
+  "footer_copyright",
+  "column_break_footer",
+  "footer_menu",
   "payments_section",
   "allowed_payment_methods"
  ],
@@ -120,6 +124,28 @@
    "fieldtype": "Link",
    "label": "Default Privacy Page",
    "options": "Web Page"
+  },
+  {
+   "fieldname": "footer_section",
+   "fieldtype": "Section Break",
+   "label": "Footer"
+  },
+  {
+   "fieldname": "footer_copyright",
+   "fieldtype": "Data",
+   "label": "Footer Copyright",
+   "description": "Shown in the storefront footer. The literal token {year} is left as typed and is resolved by the storefront at render time."
+  },
+  {
+   "fieldname": "column_break_footer",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "footer_menu",
+   "fieldtype": "Link",
+   "label": "Footer Menu",
+   "options": "YOB Storefront Menu",
+   "description": "Optional. A second, independent YOB Storefront Menu rendered in the footer. Leave blank for no footer menu."
   },
   {
    "fieldname": "payments_section",

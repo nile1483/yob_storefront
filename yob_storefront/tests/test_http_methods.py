@@ -28,6 +28,9 @@ READ_ONLY = {
     # get_item does. It stores nothing.
     "catalog.resolve_variant",
     "cms.get_config", "order.get_orders", "order.get_order_details",
+    # Public page read (Phase 35A). Reads a published page and projects it;
+    # stores nothing, and unlike `cms.get_page` it prices nothing either.
+    "cms.get_public_page",
     # Storefront runtime reads (Phase 25C). `get_page` prices any Product Grid
     # through the existing catalogue service into throwaway in-memory Sales
     # Orders, exactly as `get_items` does; nothing is stored.
@@ -61,7 +64,15 @@ MUTATING = {
     "order.get_payment_link", "payment.verify_payment", "payment.process_payment",
 }
 
-GUEST = {"payment.get_checkout_data", "payment.verify_payment", "payment.process_payment"}
+#: Every guest-reachable endpoint. The three payment routes are authorised by a
+#: checkout TOKEN; `cms.get_public_page` (Phase 35A) is the one route with no
+#: credential at all, because a published legal page is public by the merchant's
+#: own decision. It is a read, it projects an explicit DTO, and it grants Guest
+#: no DocType permission.
+GUEST = {
+    "payment.get_checkout_data", "payment.verify_payment", "payment.process_payment",
+    "cms.get_public_page",
+}
 
 
 def _declared_methods():
@@ -138,7 +149,7 @@ class TestDeclaredHTTPMethods(unittest.TestCase):
 class TestGuestSurfaceUnchanged(unittest.TestCase):
     """The guest surface must stay exactly three payment endpoints."""
 
-    def test_guest_endpoints_are_exactly_the_inventoried_three(self):
+    def test_guest_endpoints_are_exactly_the_inventoried_set(self):
         guest = set()
         pkg = importlib.import_module("yob_storefront.api")
         for mod_info in pkgutil.iter_modules(pkg.__path__):

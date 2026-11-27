@@ -185,6 +185,13 @@ class TestEndpointProtection(unittest.TestCase):
         "get_checkout_data",
         "process_payment",
         "verify_payment",
+        # Phase 35A. The only guest route with no token: a published storefront
+        # page (Privacy Policy, Terms & Conditions) must be readable by somebody
+        # who has never signed in. It is a READ of merchant-authored content
+        # that is already public by the merchant's own decision, it projects an
+        # explicit DTO, and it grants Guest no DocType permission. Customer-
+        # scoped blocks are excluded by type before projection.
+        "get_public_page",
     }
     # Desk-internal endpoint authorized by standard Frappe DocType permissions.
     #: Desk-only endpoints. They serve the Frappe Desk (link queries, tree

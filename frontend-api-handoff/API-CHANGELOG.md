@@ -10,6 +10,48 @@ Where nothing changed, nothing is listed.
 
 ---
 
+## 0. Branding, footer and public pages (OpenAPI 3.16.0)
+
+**Additive.** Nothing existing changed.
+
+### `cms.get_config` gains two optional fields
+
+```jsonc
+{"footer_copyright":"© {year} Shayona Technology. All rights reserved.",
+ "footer_menu":"footer"}
+```
+
+Both are `null` on an unconfigured site.
+
+**FRONTEND ACTION.** Render the copyright when present and resolve `{year}`
+yourself -- the server returns the string exactly as typed and never formats a
+date into it. Treat `footer_menu` as a **`menu_key`**: pass it to the existing
+`cms.get_menu`. There is no footer-specific menu endpoint, and the footer tree
+is the same shape as the header's.
+
+`store_logo` is NOT new -- it has always been in this response, as a
+site-relative path. If the header still renders a bundled asset, that is a
+frontend gap, not a contract change.
+
+### `cms.get_public_page` is new, and is guest-accessible
+
+```
+GET /api/method/yob_storefront.api.cms.get_public_page?slug=privacy-policy
+```
+
+**OLD** -- the only page endpoint was `cms.get_page`, which requires storefront
+application access *and* a Customer profile, so an anonymous visitor could not
+read a privacy policy at all.
+**CURRENT** -- a narrower, unauthenticated sibling returning the identical page
+shape, with `product_grid` and `target_progress` blocks omitted because both
+describe one buyer.
+**FRONTEND ACTION.** Use it on routes a signed-out visitor may hit. Keep
+`cms.get_page` where customer-specific blocks are wanted. Do not hardcode the
+legal slugs: they are ordinary merchant-managed pages. See
+`PHASE-35A-ANGULAR-HANDOFF.md` for the route-shape decision.
+
+---
+
 ## 0. A `target_progress` content block (OpenAPI 3.13.0)
 
 **Additive.** A sixth `ContentBlock` type. Nothing existing changed: the five

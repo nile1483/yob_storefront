@@ -70,6 +70,20 @@ BLOCK_TYPES = {
     "Target Progress": "target_progress",
 }
 
+#: Block types whose payload is a statement ABOUT ONE CUSTOMER, and which
+#: therefore cannot be projected for an anonymous visitor:
+#:
+#: * `product_grid` prices every card through that buyer's own SellingContext;
+#: * `target_progress` is that buyer's own target performance.
+#:
+#: They are excluded by TYPE, before the projector runs, because the projectors
+#: take `customer_doc` and would either fail or -- far worse -- answer with
+#: somebody's figures. A page that holds one still serves its other blocks.
+CUSTOMER_SCOPED_BLOCK_TYPES = frozenset({"product_grid", "target_progress"})
+
+#: What a public, unauthenticated page may contain: everything else.
+PUBLIC_BLOCK_TYPES = frozenset(set(BLOCK_TYPES.values()) - CUSTOMER_SCOPED_BLOCK_TYPES)
+
 #: Grid sort label -> the listing service's own sort mode. Price sorting is absent
 #: because ordering by price means pricing every candidate before choosing twelve.
 SORT_MODES = {
@@ -81,11 +95,16 @@ SORT_MODES = {
 MAX_GRID_ITEMS = 12
 
 
-def get_page(slug, customer_doc):
+def get_page(slug, customer_doc, allowed_types=None):
     """A published page and its blocks, or None.
 
     `customer_doc` is required because a page may hold Product Grids, and a priced
     card is meaningless without the buyer it was priced for.
+
+    `allowed_types` narrows which block types may be projected at all. It is how
+    the public (Guest) page keeps customer-scoped blocks out -- see
+    `public_page()` below. `None` means every type, which is the authenticated
+    behaviour and is unchanged.
     """
 
     page = frappe.db.get_value(
@@ -105,7 +124,7 @@ def get_page(slug, customer_doc):
 
     for row in rows:
         projected = project_block(row.block, customer_doc, row.section_style,
-                                  row.content_width)
+                                  row.content_width, allowed_types=allowed_types)
         if projected:
             blocks.append(projected)
 
@@ -118,7 +137,25 @@ def get_page(slug, customer_doc):
     }
 
 
-def project_block(block_name, customer_doc, section_style=None, content_width=None):
+def public_page(slug):
+    """A published page for an UNAUTHENTICATED visitor (Phase 35A).
+
+    The same projection the authenticated page uses, with two differences, both
+    of them restrictions:
+
+    * no customer, so nothing can be priced or personalised;
+    * `PUBLIC_BLOCK_TYPES` only, so a merchant who drops a Product Grid or a
+      Target Progress block onto a legal page publishes neither.
+
+    Publishing is still `enabled = 1` and nothing else, so an unpublished page
+    is `None` here exactly as it is for a signed-in buyer.
+    """
+
+    return get_page(slug, None, allowed_types=PUBLIC_BLOCK_TYPES)
+
+
+def project_block(block_name, customer_doc, section_style=None, content_width=None,
+                  allowed_types=None):
     """One block as its discriminated payload, or None when unusable.
 
     `section_style` and `content_width` are the PLACEMENT's presentation keys --
@@ -143,6 +180,12 @@ def project_block(block_name, customer_doc, section_style=None, content_width=No
         return None
 
     machine_type = BLOCK_TYPES[block.block_type]
+
+    # Checked BEFORE the projector is called, never after: a customer-scoped
+    # projector handed no customer would raise, and filtering the finished
+    # payload would mean having already computed it.
+    if allowed_types is not None and machine_type not in allowed_types:
+        return None
 
     payload = {"type": machine_type, "block_name": block.block_name,
                "section_style": normalise_style(section_style),
