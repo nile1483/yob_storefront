@@ -142,6 +142,9 @@ function draw(frm, $wrapper, panel) {
 			<div class="text-muted" style="margin-top:10px">${frappe.utils.escape_html(
 				panel.accounting_note
 			)}</div>
+			<div class="text-muted" style="margin-top:2px">${__(
+				'YOB collection tracking is separate from accounting posting.'
+			)}</div>
 		</div>
 	`);
 

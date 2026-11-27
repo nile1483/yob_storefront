@@ -203,6 +203,50 @@ credentials to Frappe Payments, and retains YOB extensions for capabilities
 Payments does not provide: deterministic receipt identity, recovery by receipt,
 provider order fetch, and server-side HMAC verification.
 
+### Collection status vs ERPNext accounting status (Phase 34)
+
+YOB collection tracking and ERPNext accounting posting are **separate systems**,
+and they are allowed to disagree. This is a business decision, not a defect and
+not a synchronisation bug waiting to be fixed.
+
+```text
+ERPNext Payment Request.status : Requested
+YOB Collection Status          : Paid
+```
+
+That pair is **valid and expected** whenever money was collected and recorded
+through YOB but no ERPNext `Payment Entry` was posted for it. Phase 34 never
+creates a Payment Entry, Journal Entry, Sales Invoice, accounting advance or GL
+Entry, so for a manually recorded collection there is nothing that would move
+ERPNext's own status -- that status is driven by
+`update_payment_requests_as_per_pe_references`, which runs off Payment Entry
+references. YOB deliberately does **not** write `Paid` into the native field: a
+`Paid` Payment Request with no Payment Entry behind it would misreport the
+accounting position to every ERPNext report that trusts the field.
+
+**Native ERPNext status is never the YOB collection authority.** The YOB payment
+panel and `services/collection_service.py` are authoritative, and the derived
+status is CALCULATED from the collection records on every read -- it is not
+stored anywhere, and there is deliberately no second editable status field to
+drift out of step:
+
+| Derived status | Meaning |
+| --- | --- |
+| `Unpaid` | nothing collected yet |
+| `Partially Paid` | some collected, a balance remains |
+| `Paid` | the requested amount is fully collected |
+| `Awaiting Payment` | committed via Pay Later, nothing collected |
+| `Processing` | a provider attempt is open, not yet settled |
+| `Failed` | the last provider attempt failed |
+| `Cancelled` | the obligation was cancelled |
+| `Expired` | the obligation is past its usable life |
+
+Provider settlement is the one path that *does* also move the native field,
+because a captured provider payment is a real, externally verifiable event; a
+manual collection recorded by staff is not, and stops at the YOB records. An
+operator comparing the two fields in Desk is therefore comparing a collection
+fact with an accounting fact, and the Desk panel says so.
+
 ## Catalog listing (Phase 22B-1, retired legacy path in 22B-3)
 
 Responsibilities are now split cleanly, and there is only one product path.

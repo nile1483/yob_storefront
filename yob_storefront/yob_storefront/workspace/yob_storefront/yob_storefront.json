@@ -213,7 +213,7 @@
    "hidden": 0,
    "is_query_report": 0,
    "label": "Payments",
-   "link_count": 4,
+   "link_count": 5,
    "onboard": 0,
    "type": "Card Break"
   },
@@ -249,6 +249,18 @@
    "label": "Razorpay Payment Log",
    "link_count": 0,
    "link_to": "Razorpay Payment Log",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "dependencies": "",
+   "description": "",
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Payment Records",
+   "link_count": 0,
+   "link_to": "YOB Payment Record",
    "link_type": "DocType",
    "onboard": 0,
    "type": "Link"
@@ -324,7 +336,7 @@
    "type": "Link"
   }
  ],
- "modified": "2026-10-27 09:00:00.000000",
+ "modified": "2026-11-27 16:30:00.000000",
  "modified_by": "Administrator",
  "module": "yob_storefront",
  "name": "YOB Storefront",

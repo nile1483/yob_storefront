@@ -538,3 +538,173 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PaymentRecordNavigationCase(unittest.TestCase):
+    """Phase 34 operational cleanup: `YOB Payment Record` is reachable in Desk.
+
+    The DocType shipped in Phase 34 as a primary operational record -- it is what
+    an operator reads to answer "what has actually been collected against this
+    obligation" -- but it was reachable only through the Payment Request panel.
+    A main DocType with Desk permissions and no navigation entry is a gap: an
+    operator who is not already looking at a Payment Request cannot find it.
+
+    BOTH Desk structures are asserted, for the reason recorded on the Phase 25
+    sidebar test above: the workspace CARDS and the left SIDEBAR are different
+    DocTypes fed by different files, and passing one says nothing about the other.
+
+    The sidebar read here is `Sidebar` / `Sidebar Item`, which is what Frappe
+    16.53 renders (`workspace.py` resolves a module's shells out of `Sidebar`).
+    The older `Workspace Sidebar` rows still present on long-lived sites are a
+    pre-v16 leftover and are not what Desk draws.
+    """
+
+    DOCTYPE = "YOB Payment Record"
+    GROUP = "Payments"
+
+    #: The group must keep what it already had; a new entry may not displace one.
+    ESTABLISHED_PAYMENT_LINKS = (
+        "Payment Method",
+        "Payment Method Assignment",
+        "Razorpay Payment Log",
+    )
+
+    @staticmethod
+    def _grouped(rows, break_type):
+        """Fold an ordered link table into {group label: [link_to, ...]}.
+
+        Grouping is what is actually being tested -- a link that exists but sits
+        under `Catalog` is a wrong answer, and a flat `link_to` set cannot see
+        the difference.
+        """
+
+        groups, current = {}, None
+
+        for row in rows:
+            if row.type == break_type:
+                current = row.label
+                groups.setdefault(current, [])
+            elif row.type == "Link" and current:
+                groups[current].append(row.link_to)
+
+        return groups
+
+    def test_the_workspace_card_lists_the_payment_record(self):
+        rows = frappe.get_all(
+            "Workspace Link", filters={"parent": "YOB Storefront"},
+            fields=["label", "type", "link_to"], order_by="idx")
+
+        groups = self._grouped(rows, "Card Break")
+
+        self.assertIn(self.GROUP, groups, "the workspace page has no Payments card")
+        self.assertIn(self.DOCTYPE, groups[self.GROUP],
+                      f"{self.DOCTYPE} is not on the Payments card")
+
+        for existing in self.ESTABLISHED_PAYMENT_LINKS:
+            self.assertIn(existing, groups[self.GROUP],
+                          f"the pre-existing {existing} link left the Payments card")
+
+        # Grouping, not mere presence: a link filed under Catalog would satisfy
+        # a flat membership check and still be wrong on screen.
+        elsewhere = [name for name, links in groups.items()
+                     if name != self.GROUP and self.DOCTYPE in links]
+        self.assertEqual(elsewhere, [],
+                         f"{self.DOCTYPE} also appears under {elsewhere}")
+
+    def test_the_left_sidebar_lists_the_payment_record(self):
+        rows = frappe.get_all(
+            "Sidebar Item", filters={"parent": "YOB Storefront"},
+            fields=["label", "type", "link_to"], order_by="idx")
+
+        self.assertTrue(rows, "the storefront has no left sidebar at all")
+
+        groups = self._grouped(rows, "Section Break")
+
+        self.assertIn(self.GROUP, groups, "the LEFT SIDEBAR has no Payments group")
+        self.assertIn(self.DOCTYPE, groups[self.GROUP],
+                      f"{self.DOCTYPE} is not in the LEFT SIDEBAR Payments group")
+
+        for existing in self.ESTABLISHED_PAYMENT_LINKS:
+            self.assertIn(existing, groups[self.GROUP],
+                          f"the pre-existing {existing} link left the sidebar group")
+
+        elsewhere = [name for name, links in groups.items()
+                     if name != self.GROUP and self.DOCTYPE in links]
+        self.assertEqual(elsewhere, [],
+                         f"{self.DOCTYPE} also appears under {elsewhere}")
+
+    def test_the_entry_ships_from_app_source_in_both_files(self):
+        """A site-local row would not survive a fresh install or reach a new site."""
+
+        import json
+        import pathlib
+
+        app_root = pathlib.Path(frappe.get_app_path("yob_storefront"))
+
+        workspace = json.loads(
+            (app_root / "yob_storefront" / "workspace" / "yob_storefront"
+             / "yob_storefront.json").read_text())
+
+        sidebar = json.loads(
+            (app_root / "yob_storefront" / "sidebar" / "yob_storefront"
+             / "yob_storefront.json").read_text())
+
+        self.assertIn(
+            self.DOCTYPE,
+            [l.get("link_to") for l in workspace["links"] if l.get("type") == "Link"],
+            "the workspace SOURCE file does not ship the payment record link")
+
+        self.assertIn(
+            self.DOCTYPE,
+            [i.get("link_to") for i in sidebar["items"] if i.get("type") == "Link"],
+            "the sidebar SOURCE file does not ship the payment record link")
+
+        # `link_count` is how Frappe decides how many links belong to the card;
+        # inserting a link without raising it truncates the card at render time.
+        links, counted = workspace["links"], None
+
+        for index, row in enumerate(links):
+            if row.get("type") == "Card Break" and row.get("label") == self.GROUP:
+                counted = row.get("link_count")
+                members = 0
+                for following in links[index + 1:]:
+                    if following.get("type") == "Card Break":
+                        break
+                    members += 1
+                self.assertEqual(
+                    counted, members,
+                    "the Payments card break's link_count disagrees with its links")
+                break
+
+        self.assertIsNotNone(counted, "the workspace source has no Payments card")
+
+    def test_navigation_did_not_broaden_permissions(self):
+        """Navigation is not an authorisation decision.
+
+        Phase 34 settled these roles deliberately; a link in Desk must not be
+        accompanied by a quiet widening of who may read or write the records.
+        """
+
+        meta = frappe.get_meta(self.DOCTYPE)
+        granted = {p.role: p for p in meta.permissions}
+
+        self.assertEqual(
+            set(granted), {"System Manager", "Accounts Manager"},
+            "the payment record's roles changed")
+
+        system_manager = granted["System Manager"]
+        self.assertTrue(system_manager.read)
+        self.assertTrue(system_manager.write)
+        self.assertTrue(system_manager.create)
+
+        accounts_manager = granted["Accounts Manager"]
+        self.assertTrue(accounts_manager.read)
+        self.assertFalse(accounts_manager.write, "Accounts Manager gained write")
+        self.assertFalse(accounts_manager.create, "Accounts Manager gained create")
+
+        for role in granted.values():
+            self.assertFalse(role.delete, f"{role.role} may delete collection history")
+
+        for forbidden in ("Guest", "YOB Storefront Buyer", "YOB Payment Processor"):
+            self.assertNotIn(forbidden, granted,
+                             f"{forbidden} gained access to collection records")
