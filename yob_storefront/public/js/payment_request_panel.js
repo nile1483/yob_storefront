@@ -1,0 +1,384 @@
+// Copyright (c) 2026, YOB and Shayona
+//
+// Payment Request > YOB Payment.
+//
+// WHAT THIS PANEL IS
+// ------------------
+// ERPNext's Payment Request stays the obligation. This panel adds the two
+// things YOB owns: the public payment link, and YOB's COLLECTION view of what
+// has been paid against the obligation.
+//
+// WHY AN HTML FIELD
+// -----------------
+// The link is `public_base_url + "/payment/" + token`. Storing the whole URL
+// would duplicate the base URL into every row and go stale the day the domain
+// changes, so only the token is stored and the URL is rendered. Everything else
+// here -- requested, collected, remaining, status -- is DERIVED server-side and
+// must never be recomputed in the browser.
+//
+// Nothing here is a security control. Every method re-checks permissions
+// server-side; the gating below only avoids offering an action that would then
+// be refused.
+//
+// COLLECTION IS NOT ACCOUNTING. The panel says so in words, because the absence
+// of a Payment Entry is a deliberate decision rather than a gap to alarm anyone
+// about.
+//
+// Follows the same `doctype_js` + HTML-field pattern as
+// `customer_storefront_users.js`.
+
+const API = 'yob_storefront.desk.payment_request';
+
+const STATUS_STYLE = {
+	Paid: 'green',
+	'Partially Paid': 'orange',
+	Processing: 'blue',
+	'Awaiting Payment': 'blue',
+	Unpaid: 'gray',
+	Expired: 'orange',
+	Failed: 'red',
+	Cancelled: 'red',
+};
+
+frappe.ui.form.on('Payment Request', {
+	refresh(frm) {
+		render_yob_payment(frm);
+	},
+});
+
+function can_view() {
+	return frappe.perm && frappe.perm.has_perm('YOB Payment Record', 0, 'read');
+}
+
+function render_yob_payment(frm) {
+	const field = frm.get_field('custom_yob_payment_panel');
+
+	if (!field || !field.$wrapper) {
+		return;
+	}
+
+	if (frm.is_new()) {
+		field.$wrapper.html(
+			`<div class="text-muted">${__('Save the Payment Request to manage its YOB payment link.')}</div>`
+		);
+		return;
+	}
+
+	if (!can_view()) {
+		field.$wrapper.html(
+			`<div class="text-muted">${__('You do not have access to YOB collection records.')}</div>`
+		);
+		return;
+	}
+
+	field.$wrapper.html(`<div class="text-muted">${__('Loading…')}</div>`);
+
+	frappe
+		.call({ method: `${API}.get_payment_panel`, args: { payment_request: frm.doc.name } })
+		.then((r) => {
+			if (!r || !r.message) {
+				field.$wrapper.empty();
+				return;
+			}
+			draw(frm, field.$wrapper, r.message);
+		})
+		.catch(() => {
+			field.$wrapper.html(
+				`<div class="text-muted">${__('The YOB payment panel could not be loaded.')}</div>`
+			);
+		});
+}
+
+function money(value, currency) {
+	return format_currency(value || 0, currency);
+}
+
+function draw(frm, $wrapper, panel) {
+	const colour = STATUS_STYLE[panel.collection_status] || 'gray';
+
+	const rows = [
+		[__('Reference'), reference_link(panel)],
+		[__('Customer'), frappe.utils.escape_html(panel.customer_name || '—')],
+		[__('Requested Amount'), money(panel.requested_amount, panel.currency)],
+		[__('Collected'), money(panel.collected_amount, panel.currency)],
+		[__('Remaining'), money(panel.remaining_amount, panel.currency)],
+		[
+			__('Document Status'),
+			`${frappe.utils.escape_html(panel.document_status)} <span class="text-muted">(${__(
+				'Frappe docstatus'
+			)})</span>`,
+		],
+	];
+
+	if (panel.reference_accounting_outstanding !== null && panel.reference_accounting_outstanding !== undefined) {
+		rows.push([
+			__('Invoice accounting outstanding'),
+			`${money(panel.reference_accounting_outstanding, panel.currency)} <span class="text-muted">(${__(
+				'ERPNext accounting, separate from YOB collection'
+			)})</span>`,
+		]);
+	}
+
+	const $panel = $(`
+		<div class="yob-payment-panel">
+			<div style="margin-bottom:10px">
+				<span class="indicator-pill ${colour}">${frappe.utils.escape_html(
+					__(panel.collection_status)
+				)}</span>
+				<span class="text-muted" style="margin-left:8px">${__('YOB collection status')}</span>
+			</div>
+			<table class="table table-bordered" style="margin-bottom:12px">
+				<tbody>
+					${rows
+						.map(
+							([label, value]) =>
+								`<tr><td style="width:240px" class="text-muted">${label}</td><td>${value}</td></tr>`
+						)
+						.join('')}
+				</tbody>
+			</table>
+			<div class="yob-link-area" style="margin-bottom:12px"></div>
+			<div class="yob-history-area"></div>
+			<div class="text-muted" style="margin-top:10px">${frappe.utils.escape_html(
+				panel.accounting_note
+			)}</div>
+		</div>
+	`);
+
+	$wrapper.empty().append($panel);
+
+	draw_link($panel.find('.yob-link-area'), frm, panel);
+	draw_history($panel.find('.yob-history-area'), frm, panel);
+	draw_actions(frm, panel);
+}
+
+function reference_link(panel) {
+	if (!panel.reference_doctype || !panel.reference_name) {
+		return '—';
+	}
+
+	const route = `/app/${frappe.router.slug(panel.reference_doctype)}/${encodeURIComponent(
+		panel.reference_name
+	)}`;
+
+	return `<a href="${route}">${frappe.utils.escape_html(
+		`${__(panel.reference_doctype)} ${panel.reference_name}`
+	)}</a>`;
+}
+
+function draw_link($area, frm, panel) {
+	if (panel.payment_link) {
+		const $row = $(`
+			<div>
+				<div class="text-muted" style="margin-bottom:4px">${__('Public Payment Link')}</div>
+				<code style="word-break:break-all">${frappe.utils.escape_html(panel.payment_link)}</code>
+				<div style="margin-top:8px">
+					<button class="btn btn-xs btn-default yob-copy">${__('Copy Link')}</button>
+					<button class="btn btn-xs btn-default yob-open">${__('Open Payment Page')}</button>
+				</div>
+			</div>
+		`);
+
+		$row.find('.yob-copy').on('click', () => {
+			frappe.utils.copy_to_clipboard(panel.payment_link);
+		});
+
+		$row.find('.yob-open').on('click', () => {
+			window.open(panel.payment_link, '_blank', 'noopener');
+		});
+
+		$area.append($row);
+		return;
+	}
+
+	if (!panel.public_base_url_configured) {
+		$area.append(
+			`<div class="text-muted">${__(
+				'Set Public Base URL in YOB Store Settings before generating customer payment links.'
+			)}</div>`
+		);
+		return;
+	}
+
+	if (panel.link_expired) {
+		$area.append(
+			`<div class="text-muted">${__('The previous payment link expired. Generate a new one to send the customer.')}</div>`
+		);
+	}
+
+	if (panel.can_generate_link) {
+		$area.append(`<div class="text-muted">${__('No public payment link has been generated yet.')}</div>`);
+		return;
+	}
+
+	if (panel.generate_refusal) {
+		$area.append(`<div class="text-muted">${frappe.utils.escape_html(panel.generate_refusal)}</div>`);
+	}
+}
+
+function draw_history($area, frm, panel) {
+	if (!panel.history || !panel.history.length) {
+		$area.append(`<div class="text-muted">${__('No collections recorded yet.')}</div>`);
+		return;
+	}
+
+	const header = [__('Date'), __('Amount'), __('Source'), __('Method'), __('Reference'), __('Status'), ''];
+
+	const body = panel.history
+		.map((row) => {
+			const reversed = row.status === 'Reversed';
+			const cells = [
+				frappe.datetime.str_to_user(row.paid_on) || '—',
+				money(row.amount, row.currency),
+				frappe.utils.escape_html(row.source || '—'),
+				frappe.utils.escape_html(row.method || '—'),
+				frappe.utils.escape_html(row.reference || '—'),
+				reversed
+					? `<span class="indicator-pill red">${__('Reversed')}</span>`
+					: `<span class="indicator-pill green">${__('Recorded')}</span>`,
+				row.record && !reversed && panel.permissions.reverse
+					? `<button class="btn btn-xs btn-default yob-reverse" data-record="${frappe.utils.escape_html(
+							row.record
+					  )}">${__('Reverse')}</button>`
+					: '',
+			];
+
+			const style = reversed ? ' style="opacity:.6;text-decoration:line-through"' : '';
+
+			return `<tr${style}>${cells.map((c) => `<td>${c}</td>`).join('')}</tr>`;
+		})
+		.join('');
+
+	const $table = $(`
+		<div>
+			<div class="text-muted" style="margin-bottom:4px">${__('Collection History')}</div>
+			<table class="table table-bordered">
+				<thead><tr>${header.map((h) => `<th>${h}</th>`).join('')}</tr></thead>
+				<tbody>${body}</tbody>
+			</table>
+		</div>
+	`);
+
+	$table.find('.yob-reverse').on('click', function () {
+		reverse_dialog(frm, $(this).attr('data-record'));
+	});
+
+	$area.append($table);
+}
+
+function draw_actions(frm, panel) {
+	if (panel.can_generate_link && panel.permissions.generate) {
+		frm.add_custom_button(
+			__('Generate YOB Payment Link'),
+			() => {
+				frappe
+					.call({ method: `${API}.generate_payment_link`, args: { payment_request: frm.doc.name } })
+					.then((r) => {
+						if (r && r.message) {
+							frappe.show_alert({ message: __('Payment link ready'), indicator: 'green' });
+							frm.refresh();
+						}
+					});
+			},
+			__('YOB Payment')
+		);
+	}
+
+	if (panel.can_collect && panel.permissions.collect) {
+		frm.add_custom_button(__('Record Manual Payment'), () => manual_dialog(frm, panel), __('YOB Payment'));
+	}
+}
+
+function manual_dialog(frm, panel) {
+	frappe.call({ method: `${API}.get_manual_payment_methods` }).then((r) => {
+		const methods = (r && r.message) || [];
+
+		const dialog = new frappe.ui.Dialog({
+			title: __('Record Manual Payment'),
+			fields: [
+				{
+					fieldname: 'amount',
+					label: __('Amount'),
+					fieldtype: 'Currency',
+					reqd: 1,
+					default: panel.remaining_amount,
+					description: __('At most {0} is still collectible.', [
+						money(panel.remaining_amount, panel.currency),
+					]),
+				},
+				{
+					fieldname: 'paid_on',
+					label: __('Payment Date/Time'),
+					fieldtype: 'Datetime',
+					reqd: 1,
+					default: frappe.datetime.now_datetime(),
+				},
+				{
+					fieldname: 'method',
+					label: __('Method'),
+					fieldtype: 'Select',
+					options: [''].concat(methods).join('\n'),
+				},
+				{
+					fieldname: 'reference',
+					label: __('Reference / UTR / Cheque No.'),
+					fieldtype: 'Data',
+				},
+				{ fieldname: 'notes', label: __('Notes'), fieldtype: 'Small Text' },
+			],
+			primary_action_label: __('Record Payment'),
+			primary_action(values) {
+				frappe
+					.call({
+						method: `${API}.record_manual_payment`,
+						args: {
+							payment_request: frm.doc.name,
+							amount: values.amount,
+							paid_on: values.paid_on,
+							method: values.method,
+							reference: values.reference,
+							notes: values.notes,
+						},
+					})
+					.then((r) => {
+						if (r && r.message) {
+							dialog.hide();
+							frappe.show_alert({ message: __('Payment recorded'), indicator: 'green' });
+							frm.refresh();
+						}
+					});
+			},
+		});
+
+		dialog.show();
+	});
+}
+
+function reverse_dialog(frm, record) {
+	const dialog = new frappe.ui.Dialog({
+		title: __('Reverse Payment Record'),
+		fields: [
+			{
+				fieldname: 'reason',
+				label: __('Reason'),
+				fieldtype: 'Small Text',
+				reqd: 1,
+				description: __('The record is kept for audit and stops counting towards the collected amount.'),
+			},
+		],
+		primary_action_label: __('Reverse'),
+		primary_action(values) {
+			frappe
+				.call({ method: `${API}.reverse_payment`, args: { record, reason: values.reason } })
+				.then((r) => {
+					if (r && r.message) {
+						dialog.hide();
+						frappe.show_alert({ message: __('Payment record reversed'), indicator: 'orange' });
+						frm.refresh();
+					}
+				});
+		},
+	});
+
+	dialog.show();
+}

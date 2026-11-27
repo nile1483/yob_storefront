@@ -217,6 +217,21 @@ class TestEndpointProtection(unittest.TestCase):
         "create_storefront_user",
         "update_storefront_user",
         "remove_storefront_user",
+        # Payment Request > YOB Payment (Phase 34B). Desk administration of a
+        # payment obligation, so the posture is DocType permissions rather than
+        # storefront application access: an operator is not a buyer, and
+        # `require_application` would authorise the wrong party. Each method
+        # checks Payment Request access on the document plus the YOB Payment
+        # Record permission the action needs; see
+        # `desk/payment_request.py::_load` / `_assert_may_*`, and the
+        # per-function refusals in
+        # `test_payment_request_panel.py::PaymentPanelPermissionCase`.
+        "get_payment_panel",
+        "generate_payment_link",
+        "record_manual_payment",
+        "reverse_payment",
+        "get_manual_payment_methods",
+        "get_public_base_url_status",
     }
 
     def _endpoints(self):

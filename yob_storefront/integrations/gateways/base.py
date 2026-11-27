@@ -84,19 +84,32 @@ class Obligation:
     payment_request: object
     sales_order: object = None
 
+    #: What this attempt may collect, in business units. None means "the whole
+    #: obligation", which is what a storefront cart attempt always is.
+    #:
+    #: Phase 34 added it because a BACKEND Payment Request can have part of its
+    #: amount collected already -- by a manual collection, or capped by the
+    #: reference document's own remaining payable amount. The provider must then
+    #: be asked for `payable_now`, not for `grand_total`. The caller computes it
+    #: under a lock (`collection_service.payable_now`); this dataclass only
+    #: carries it, so no driver has to know the rule.
+    payable_amount: float | None = None
+
     @classmethod
-    def pending(cls, payment_request) -> "Obligation":
+    def pending(cls, payment_request, payable_amount=None) -> "Obligation":
         """Pre-commitment view: the immutable obligation, no order yet."""
 
-        return cls(payment_request=payment_request, sales_order=None)
+        return cls(payment_request=payment_request, sales_order=None,
+                   payable_amount=payable_amount)
 
     @property
     def amount_minor(self) -> int:
         """Amount in the provider's smallest currency unit (paise, cents).
 
-        Derived from the IMMUTABLE Payment Request, never from a Cart and never
-        from the Sales Order -- the Sales Order is cross-checked against it by
-        the caller, but the obligation is what the buyer agreed to pay.
+        Derived from the IMMUTABLE Payment Request -- or from the `payable_amount`
+        the caller computed from it -- never from a Cart and never from the Sales
+        Order. The Sales Order is cross-checked against the obligation by the
+        caller, but the obligation is what the buyer agreed to pay.
 
         Decimal via str(), not float arithmetic: ``135.7 * 100`` is
         13569.999999999998 in binary floating point, and this value is money
@@ -107,7 +120,10 @@ class Obligation:
         which takes major units and multiplies by 100 itself.
         """
 
-        amount = Decimal(str(self.payment_request.grand_total or 0))
+        payable = (self.payment_request.grand_total
+                   if self.payable_amount is None else self.payable_amount)
+
+        amount = Decimal(str(payable or 0))
 
         return int(
             (amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)

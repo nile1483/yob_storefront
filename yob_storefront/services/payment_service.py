@@ -1,5 +1,6 @@
 import frappe
 import razorpay
+from frappe.utils import cint, flt, now_datetime
 
 from yob_storefront.api.response import (
     HTTP_CONFLICT,
@@ -17,8 +18,14 @@ from yob_storefront.api.response import (
     success_response,
 )
 from yob_storefront.integrations.razorpay import client as razorpay_client
+from yob_storefront.services.collection_service import (
+    PAID,
+    PARTIALLY_PAID,
+    derived_status,
+    record_provider_collection,
+)
 from yob_storefront.services.payment_request_service import (
-    validate_sales_order_source,
+    validate_reference_source,
 )
 
 # Provider credentials and SDK calls live in integrations/razorpay/client.py.
@@ -223,6 +230,35 @@ def get_payment_request_by_razorpay_order_id(razorpay_order_id):
 # =========================================================
 
 
+def _native_status_after_collection(pr) -> str:
+    """ERPNext's `status` value that matches what YOB has actually collected.
+
+    Mapped from the DERIVED collection status rather than asserted, so the
+    native field cannot claim `Paid` for an obligation only part of which was
+    collected. Only these two values are ever written here: everything else in
+    ERPNext's vocabulary belongs to ERPNext's own flows.
+    """
+
+    pr.reload()
+
+    status = derived_status(pr)
+
+    if status == PAID:
+        return "Paid"
+
+    if status == PARTIALLY_PAID:
+        return "Partially Paid"
+
+    # A verified capture that leaves the obligation neither paid nor partially
+    # paid should be impossible. Say so loudly rather than inventing a status.
+    frappe.log_error(
+        f"{pr.name} settled a verified payment but derives status {status}",
+        "YOB Collection Status Integrity",
+    )
+
+    return "Partially Paid"
+
+
 def process_success_payment(
     razorpay_order_id,
     razorpay_payment_id,
@@ -286,9 +322,23 @@ def process_success_payment(
         return settled
 
     # -------------------------------------------------
-    # The exact committed Sales Order
+    # The exact reference this obligation was issued against
     # -------------------------------------------------
-    so = validate_sales_order_source(pr)
+    # The generic dispatcher, not the Sales-Order-only validator.
+    #
+    # THE DEFECT THIS FIXES. Settlement validated the reference as a Sales Order
+    # unconditionally, so a Sales-Invoice-origin payment was refused at its first
+    # check (`reference_doctype != "Sales Order"`) -- AFTER the provider had
+    # captured the money. The customer paid, YOB recorded nothing, the
+    # obligation stayed Unpaid with a live token, and a retry answered "payment
+    # has already been completed" because the driver found the captured payment.
+    # The cart flow never saw it: its reference is always a Sales Order.
+    #
+    # `validate_reference_source` routes a Sales Invoice to
+    # `validate_sales_invoice_source` and everything else to the Sales Order
+    # validator, so the identity rules are the SAME ones the public page already
+    # applies -- there is no second copy of the logic.
+    so = validate_reference_source(pr)
 
     if is_error(so):
         return so
@@ -328,9 +378,32 @@ def process_success_payment(
             status_code=HTTP_CONFLICT,
         )
 
-    # Amounts are compared against the IMMUTABLE obligation, which
-    # validate_sales_order_source has just proven equals the Sales Order.
-    expected_amount = int(round(float(pr.grand_total) * 100))
+    # THE AMOUNT WE ASKED FOR, not simply `grand_total`.
+    #
+    # Until Phase 34 those were the same number, because a storefront attempt
+    # always asks for the whole obligation. A BACKEND obligation may have part
+    # of its amount collected already -- manually, or capped by the reference
+    # document's own remaining payable amount -- so the provider order is
+    # created for `payable_now` and `custom_provider_amount_minor` records it.
+    #
+    # A legacy row has no such field and falls back to the old rule, so every
+    # pre-34 obligation is verified exactly as before.
+    requested_minor = int(round(float(pr.grand_total) * 100))
+    expected_amount = cint(pr.get("custom_provider_amount_minor")) or requested_minor
+
+    # Sanity, not policy: the field is server-written and read-only, so a value
+    # outside the obligation means the row is corrupt. Fail closed.
+    if expected_amount <= 0 or expected_amount > requested_minor:
+        frappe.log_error(
+            f"{pr.name} provider amount {expected_amount} is outside its "
+            f"obligation of {requested_minor}",
+            "YOB Payment Amount Integrity",
+        )
+        return error_response(
+            PAYMENT_AMOUNT_MISMATCH,
+            "This payment cannot be verified right now.",
+            status_code=HTTP_CONFLICT,
+        )
 
     if payment.get("amount") != expected_amount:
         return error_response(
@@ -358,38 +431,71 @@ def process_success_payment(
         status="Received"
     )
 
+    # ONE collection record, before the status is written -- so the status can
+    # be DERIVED from recorded money rather than asserted.
+    #
+    # Idempotent on the provider payment id, with a UNIQUE index behind it, so a
+    # retried callback, a duplicate webhook or a browser refresh can never
+    # produce a second record. It creates NO accounting document: no Payment
+    # Entry, no Journal Entry, no Sales Invoice, no GL effect.
+    record_provider_collection(
+        pr,
+        amount=flt(payment["amount"]) / 100,
+        paid_on=now_datetime(),
+        method=payment.get("method"),
+        provider_order_id=razorpay_order_id,
+        provider_payment_id=razorpay_payment_id,
+        provider_log=log.name,
+    )
+
     # Narrow field updates, never pr.save(): a whole-document save on an issued
     # Payment Request rewrites grand_total and currency from whatever the
     # in-memory document holds. This was the last such save in the payment path.
     #
-    # `status = "Paid"` uses ERPNext's own Payment Request status vocabulary
-    # rather than a YOB state machine, and is what makes the idempotency guard
-    # above real. It also stops the settled obligation resolving from its
-    # checkout token (resolve_checkout_token treats Paid as closed) and stops it
-    # being reused as a Proceed candidate.
-    frappe.db.set_value("Payment Request", pr.name, {
+    # The native `status` keeps ERPNext's own vocabulary rather than a YOB state
+    # machine, and is now TRUE to what was collected: a provider order created
+    # for part of a backend obligation settles it to `Partially Paid`, not to
+    # `Paid`. For a storefront attempt -- which always asks for the whole
+    # obligation -- this is `Paid`, exactly as before.
+    values = {
         "transaction_date": frappe.utils.today(),
         "mode_of_payment": "Razorpay",
         "custom_razorpay_payment_id": razorpay_payment_id,
         "custom_razorpay_signature": razorpay_signature,
         "custom_razorpay_status": payment["status"],
         "custom_razorpay_response": frappe.as_json(payment),
-        "status": "Paid",
-        # The obligation is settled, so the bearer credential is withdrawn.
-        # This is a specific lifecycle reason to revoke -- unlike the Cart -> SO
-        # transition, which deliberately keeps the token usable.
-        "custom_checkout_token": None,
-        "custom_checkout_expiry": None,
-    })
+        "status": _native_status_after_collection(pr),
+    }
+
+    # THE CREDENTIAL SURVIVES (Phase 34). It used to be destroyed here, which
+    # made the paid link answer `checkout_token_invalid` -- an error page where a
+    # receipt belongs, and nothing left for a partially collected obligation to
+    # be paid against. Replay protection moved to where it belongs: the payment
+    # path refuses a closed or fully collected obligation, while the status page
+    # may still render it. See `resolve_checkout_token(allow_closed=...)`.
+    frappe.db.set_value("Payment Request", pr.name, values)
     frappe.clear_document_cache("Payment Request", pr.name)
 
     log.status = "Completed"
-    log.reference_doctype = "Sales Order"
-    log.reference_name = so.name
+    # The OBLIGATION's reference, not a hardcoded "Sales Order".
+    #
+    # The second half of the same defect. `save_razorpay_payment_log` already
+    # sets this pair from the Payment Request at insert; these two lines then
+    # overwrote the doctype with a constant, so an invoice-origin settlement
+    # wrote `reference_doctype = "Sales Order"` with an invoice NAME and the
+    # Dynamic Link refused it -- "Could not find Reference Name: SINV-..." --
+    # again after the provider had captured the money. The log's own Select
+    # already allows Sales Invoice.
+    log.reference_doctype = pr.reference_doctype
+    log.reference_name = pr.reference_name
     log.save(ignore_permissions=True)
 
     return success_response(
         {
+            # CANONICAL since Phase 34 -- see `api/payment._client_response`.
+            "reference_doctype": pr.reference_doctype,
+            "reference_name": pr.reference_name,
+            # DEPRECATED compatibility alias, same value.
             "sales_order": so.name,
             "payment_request": pr.name,
             "payment_id": razorpay_payment_id
@@ -415,6 +521,14 @@ def _already_settled(pr, razorpay_payment_id):
     if pr.custom_razorpay_payment_id == razorpay_payment_id:
         return success_response(
             {
+                # The same canonical pair, so a REPLAYED settlement answers the
+                # same shape as the first one. Without it the two differed, and
+                # a client could not read the reference from a retry at all.
+                "reference_doctype": pr.reference_doctype,
+                "reference_name": pr.reference_name,
+                # The legacy alias keeps its exact existing value, None for a
+                # non-Sales-Order reference included: it is deprecated, and
+                # widening it would change a published value rather than add one.
                 "sales_order": pr.reference_name if pr.reference_doctype == "Sales Order" else None,
                 "payment_request": pr.name,
                 "payment_id": razorpay_payment_id,

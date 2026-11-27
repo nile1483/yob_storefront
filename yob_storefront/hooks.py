@@ -69,6 +69,17 @@ doctype_js = {
         # source of truth and its role-sync hooks stay in charge of the role.
         "public/js/customer_storefront_users.js",
     ],
+    # Payment Request > YOB Payment (Phase 34B). Renders an HTML custom field
+    # from `desk.payment_request`; it stores no display values, and the public
+    # link is built from the token plus the canonical base URL rather than
+    # persisted. ERPNext's Payment Request remains the obligation.
+    "Payment Request": "public/js/payment_request_panel.js",
+    # One click from a transaction to ITS Payment Requests. ERPNext already
+    # links them in its own dashboards, so this adds the filtered list rather
+    # than overriding that panel -- and never a public link, because one
+    # reference can carry several requests.
+    "Sales Order": "public/js/transaction_yob_payments.js",
+    "Sales Invoice": "public/js/transaction_yob_payments.js",
     # A list: Frappe accumulates doctype_js values and loads every file, so the
     # filter grid helper and the Product Content launcher stay separate concerns.
     "Item": [

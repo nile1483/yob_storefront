@@ -1,15 +1,24 @@
 import frappe
 from yob_core.api.boundary import yob_api
 from yob_auth.security.decorators import require_application
+from frappe.utils import now_datetime
+
 from yob_storefront.api.response import (
+    HTTP_CONFLICT,
     HTTP_NOT_FOUND,
     HTTP_UNPROCESSABLE,
     ORDER_NOT_FOUND,
+    PAYMENT_ALREADY_PROCESSED,
     VALIDATION_FAILED,
     error_response,
     success_response,
 )
+from yob_storefront.services.collection_service import (
+    collection_summary,
+    is_collectible,
+)
 from yob_storefront.services.order_service import order_address_display
+from yob_storefront.services.payment_request_service import rotate_credential
 from yob_storefront.utils.context import STOREFRONT_APP, get_storefront_customer
 
 # ---------------- ORDER LIST ----------------
@@ -187,4 +196,154 @@ def get_order_details(order_id=None, auth_context=None):
     return success_response(
         data=data,
         notice="Order fetched successfully"
+    )
+
+# ---------------- PENDING PAYMENTS ----------------
+
+@frappe.whitelist(methods=["GET"])
+@yob_api
+@require_application(STOREFRONT_APP, profile_doctype="Customer")
+def get_pending_payments(auth_context=None):
+    """The buyer's own payment obligations that still owe money (Phase 34J).
+
+    WHY THIS EXISTS. A buyer who reaches the payment page and closes it -- or
+    who chooses Pay Later -- still has a real obligation, a real Draft Sales
+    Order and a live payment link. Until now nothing in the storefront could
+    find it again, so the only way back was the original URL. Returning to the
+    cart was no help either: after commitment the Cart is `Ordered`, so Proceed
+    answers `cart_not_found`.
+
+    TENANT ISOLATION. The Customer comes from the trusted `auth_context` and is
+    the ONLY filter that selects rows -- never a request parameter. A buyer
+    therefore cannot list another Customer's obligations even by guessing a
+    Payment Request name, because the name is not an input here at all.
+
+    The token is deliberately NOT published. `get_payment_link` issues the path
+    on demand, which keeps a live bearer credential out of a list response that
+    a browser may cache or log.
+    """
+
+    customer = get_storefront_customer(auth_context).name
+
+    rows = frappe.get_all(
+        "Payment Request",
+        filters={
+            "party_type": "Customer",
+            "party": customer,
+            "docstatus": ["<", 2],
+            "status": ["not in", ("Paid", "Cancelled")],
+        },
+        fields=["name", "reference_doctype", "reference_name", "grand_total",
+                "currency", "creation", "transaction_date", "custom_cart",
+                "custom_committed_at", "custom_checkout_token",
+                "custom_checkout_expiry", "custom_razorpay_order_id",
+                "custom_razorpay_payment_id", "status", "docstatus"],
+        order_by="creation desc",
+        ignore_permissions=True,
+    )
+
+    pending = []
+
+    for row in rows:
+        summary = collection_summary(frappe._dict(row))
+
+        if summary["remaining_amount"] <= 0.005:
+            continue
+
+        pending.append({
+            "payment_request": row.name,
+            "reference_doctype": row.reference_doctype,
+            "reference_name": row.reference_name,
+            "date": row.transaction_date or row.creation,
+            "currency": row.currency,
+            "requested_amount": summary["requested_amount"],
+            "collected_amount": summary["collected_amount"],
+            "remaining_amount": summary["remaining_amount"],
+            "collection_status": summary["collection_status"],
+            # The SPA calls `get_payment_link` for the path; a list must not
+            # carry bearer credentials.
+            "payable": summary["is_payable"],
+        })
+
+    return success_response(
+        data=pending,
+        notice="Pending payments fetched successfully",
+        meta={"count": len(pending)},
+    )
+
+
+@frappe.whitelist(methods=["POST"])
+@yob_api
+@require_application(STOREFRONT_APP, profile_doctype="Customer")
+def get_payment_link(payment_request=None, auth_context=None):
+    """Pay Now: the path to the buyer's EXISTING obligation (Phase 34J).
+
+    Opens the same Payment Request. It never creates another Payment Request
+    and never creates another Sales Order -- which is the whole point: a buyer
+    returning later must land on the obligation they already have, not generate
+    a second one.
+
+    An expired credential is ROTATED on the obligation the caller already owns.
+    That is the behaviour `issue_checkout_credential` already has for a live
+    cart (expiry kills the credential, not the obligation); this makes it
+    reachable for a committed one, where there is no Draft Cart left for
+    Proceed to find.
+
+    Ownership is re-derived from `auth_context` and compared against the stored
+    party. A Payment Request belonging to another Customer answers exactly what
+    a non-existent one answers.
+    """
+
+    customer = get_storefront_customer(auth_context).name
+
+    if not payment_request:
+        return error_response(
+            VALIDATION_FAILED,
+            "A payment request is required.",
+            field="payment_request",
+            status_code=HTTP_UNPROCESSABLE,
+        )
+
+    row = frappe.db.get_value(
+        "Payment Request", payment_request,
+        ["name", "party_type", "party", "docstatus", "status"], as_dict=True)
+
+    # ONE answer for "does not exist" and "belongs to somebody else", so the
+    # endpoint cannot be used to discover another customer's payment requests.
+    if not row or row.party_type != "Customer" or row.party != customer:
+        return error_response(
+            ORDER_NOT_FOUND,
+            "That payment request was not found.",
+            status_code=HTTP_NOT_FOUND,
+        )
+
+    pr = frappe.get_doc("Payment Request", row.name)
+    summary = collection_summary(pr)
+
+    # `is_collectible`, not `is_payable`. The difference is credential expiry:
+    # the caller here is the authenticated OWNER, so an expired link is rotated
+    # below rather than treated as a closed obligation. A public token holder
+    # gets the stricter `is_payable` test on the payment page.
+    if not is_collectible(pr):
+        return error_response(
+            PAYMENT_ALREADY_PROCESSED,
+            "There is nothing left to pay on this request.",
+            status_code=HTTP_CONFLICT,
+        )
+
+    token = pr.custom_checkout_token
+
+    if not token or (pr.custom_checkout_expiry
+                     and pr.custom_checkout_expiry < now_datetime()):
+        token = rotate_credential(pr.name)
+
+    return success_response(
+        {
+            "payment_request": pr.name,
+            "token": token,
+            "payment_url": f"/payment/{token}",
+            "remaining_amount": summary["remaining_amount"],
+            "currency": pr.currency,
+        },
+        notice="Payment link ready",
     )

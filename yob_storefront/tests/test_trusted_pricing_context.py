@@ -1002,6 +1002,17 @@ class WhitelistedErpnextCallInventoryCase(unittest.TestCase):
     #: REPLACED (moved to a trusted internal equivalent) or MONITOR (whitelisted
     #: and could acquire a gate).
     INVENTORY = {
+        ("erpnext.accounts.doctype.payment_request.payment_request", "get_amount"):
+            "APPROVED -- Phase 34. NOT whitelisted (no `@frappe.whitelist`), so "
+            "it is not a client-reachable endpoint and gates nothing; it is a "
+            "pure computation over fields of a document the caller already "
+            "loaded: Sales Order -> `(rounded_total or grand_total) - "
+            "advance_paid`, Sales Invoice -> `outstanding_amount`. Used by "
+            "`collection_service.reference_payable_ceiling` so YOB does not "
+            "reimplement ERPNext's definition of what a document still owes. "
+            "Both arguments are server-derived -- the reference comes from the "
+            "token-resolved Payment Request, never from a request -- and the "
+            "result can only ever REDUCE what a payment link may collect.",
         ("erpnext.stock.get_item_details", "_get_item_details"):
             "REPLACED -- Phase 32H. Internal entry point, the one ERPNext's own "
             "controllers use. Replaced the whitelisted `get_item_details`, whose "

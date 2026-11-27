@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "YOB Storefront & Auth API \u2014 frontend contract",
-  "version": "3.13.0",
+  "version": "3.15.0",
   "description": "Frappe RPC API. Every response is wrapped by Frappe in an outer `message` object; inside is the YOB envelope (`data` plus optional `notice`/`meta` on success, `errors[]` on failure). There is no `success` boolean: branch on HTTP status, then `errors[0].code`.\n\nAuthenticated storefront endpoints need the HttpOnly `sid` cookie and, for non-GET, `X-Frappe-CSRF-Token`.\n\nThe three payment endpoints are PUBLIC. `/payment/<token>` requires NO storefront session: `get_checkout_data` and `process_payment` are authorized by the checkout token, and `verify_payment` by Razorpay's HMAC signature. Do not place them behind a session guard.\n\nSee FRONTEND-CONTRACT.md for prose that this document cannot fully express."
  },
  "servers": [
@@ -2295,6 +2295,200 @@
       "above_order",
       "below_order"
      ]
+    }
+   },
+   "PaymentMoney": {
+    "type": "object",
+    "description": "What is owed, as YOB COLLECTION amounts. Not accounting state: `collected_amount` is the sum of YOB Payment Records, and a Sales Invoice's own accounting outstanding is a separate, labelled field on the invoice projection.",
+    "required": [
+     "currency",
+     "requested_amount",
+     "collected_amount",
+     "remaining_amount",
+     "payable_now"
+    ],
+    "properties": {
+     "currency": {
+      "type": "string"
+     },
+     "requested_amount": {
+      "type": "number",
+      "description": "The immutable Payment Request amount."
+     },
+     "collected_amount": {
+      "type": "number",
+      "description": "Sum of active YOB collection records."
+     },
+     "remaining_amount": {
+      "type": "number",
+      "description": "requested - collected, never negative."
+     },
+     "payable_now": {
+      "type": "number",
+      "description": "The ONLY amount a payment may be started for. min(remaining, reference payable ceiling). 0 when nothing may be paid."
+     }
+    }
+   },
+   "PaymentState": {
+    "type": "object",
+    "description": "YOB COLLECTION status. Not an accounting status, and not the document's docstatus.",
+    "required": [
+     "collection_status",
+     "is_payable"
+    ],
+    "properties": {
+     "collection_status": {
+      "type": "string",
+      "enum": [
+       "Unpaid",
+       "Partially Paid",
+       "Paid",
+       "Processing",
+       "Awaiting Payment",
+       "Expired",
+       "Failed",
+       "Cancelled"
+      ]
+     },
+     "is_payable": {
+      "type": "boolean",
+      "description": "False means render a status page and offer no payment action. `payment_methods` is then always empty."
+     }
+    }
+   },
+   "PaymentReceiptEntry": {
+    "type": "object",
+    "description": "One collected payment, safe for a token holder. The provider reference is TRUNCATED; signatures and raw provider payloads are never published.",
+    "properties": {
+     "amount": {
+      "type": "number"
+     },
+     "currency": {
+      "type": "string"
+     },
+     "paid_on": {
+      "type": "string",
+      "nullable": true
+     },
+     "source": {
+      "type": "string",
+      "enum": [
+       "Razorpay",
+       "Manual"
+      ]
+     },
+     "method": {
+      "type": "string",
+      "nullable": true
+     },
+     "reference": {
+      "type": "string",
+      "nullable": true
+     }
+    }
+   },
+   "PendingPaymentEntry": {
+    "type": "object",
+    "description": "One of the signed-in customer's own unpaid obligations. Carries NO bearer token: call `get_payment_link` for the path.",
+    "properties": {
+     "payment_request": {
+      "type": "string"
+     },
+     "reference_doctype": {
+      "type": "string",
+      "enum": [
+       "Sales Order",
+       "Sales Invoice",
+       "Cart"
+      ]
+     },
+     "reference_name": {
+      "type": "string"
+     },
+     "date": {
+      "type": "string",
+      "nullable": true
+     },
+     "currency": {
+      "type": "string"
+     },
+     "requested_amount": {
+      "type": "number"
+     },
+     "collected_amount": {
+      "type": "number"
+     },
+     "remaining_amount": {
+      "type": "number"
+     },
+     "collection_status": {
+      "type": "string"
+     },
+     "payable": {
+      "type": "boolean"
+     }
+    }
+   },
+   "PendingPaymentsResponse": {
+    "type": "object",
+    "properties": {
+     "message": {
+      "type": "object",
+      "properties": {
+       "data": {
+        "type": "array",
+        "items": {
+         "$ref": "#/components/schemas/PendingPaymentEntry"
+        }
+       },
+       "notice": {
+        "type": "string"
+       },
+       "meta": {
+        "type": "object",
+        "properties": {
+         "count": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "PaymentLinkResponse": {
+    "type": "object",
+    "properties": {
+     "message": {
+      "type": "object",
+      "properties": {
+       "data": {
+        "type": "object",
+        "description": "Pay Now: the path to the EXISTING obligation. Never creates another Payment Request or Sales Order; rotates an expired credential on the same obligation.",
+        "properties": {
+         "payment_request": {
+          "type": "string"
+         },
+         "token": {
+          "type": "string"
+         },
+         "payment_url": {
+          "type": "string",
+          "description": "Relative path, e.g. /payment/<token>."
+         },
+         "remaining_amount": {
+          "type": "number"
+         },
+         "currency": {
+          "type": "string"
+         }
+        }
+       },
+       "notice": {
+        "type": "string"
+       }
+      }
+     }
     }
    }
   }
@@ -4967,7 +5161,7 @@
       }
      }
     },
-    "description": "**PUBLIC TOKEN**",
+    "description": "The public payment/status page for ONE Payment Request. Additive since 3.14.0: `source_kind` ('cart' | 'sales_order' | 'sales_invoice'), `money` (PaymentMoney), `state` (PaymentState) and `receipt` (PaymentReceiptEntry[], present once anything has been collected). The existing keys -- source_doctype, source_name, amount, currency, payment_request, payment_methods -- are unchanged. The endpoint now also renders a PAID, CANCELLED or reference-cancelled obligation as a status page with `state.is_payable = false` and an empty `payment_methods`, where it previously answered `checkout_token_invalid`. An EXPIRED credential is still refused.",
     "parameters": [
      {
       "name": "token",
@@ -5005,6 +5199,8 @@
            "payment_method": "razorpay",
            "payment_request": "ACC-PRQ-2026-00001",
            "razorpay_key": "rzp_test_EXAMPLE",
+           "reference_doctype": "Sales Order",
+           "reference_name": "SAL-ORD-2026-00001",
            "sales_order": "SAL-ORD-2026-00001"
           }
          }
@@ -5044,7 +5240,7 @@
       }
      }
     },
-    "description": "**PUBLIC TOKEN**",
+    "description": "**PUBLIC TOKEN**\n\nREFERENCE FIELDS (Phase 34). `reference_doctype` + `reference_name` are the CANONICAL identification of the document that was paid, and are what new client code must read -- they may be `Sales Order` or `Sales Invoice`. `sales_order` is a DEPRECATED compatibility alias kept for the deployed Angular storefront: it carries the same document NAME, which for an invoice-origin request means an invoice name under a field called `sales_order`. Never use `sales_order` to determine the source type.",
     "requestBody": {
      "required": true,
      "content": {
@@ -5062,6 +5258,17 @@
         }
        }
       }
+     }
+    },
+    "x-deprecated-response-fields": {
+     "sales_order": {
+      "status": "deprecated",
+      "replaced_by": [
+       "reference_doctype",
+       "reference_name"
+      ],
+      "reason": "carries an invoice name for an invoice-origin request; it is not a type discriminator",
+      "since": "3.15.0"
      }
     }
    }
@@ -5087,6 +5294,8 @@
           "data": {
            "payment_id": "pay_EXAMPLE0001",
            "payment_request": "ACC-PRQ-2026-00001",
+           "reference_doctype": "Sales Order",
+           "reference_name": "SAL-ORD-2026-00001",
            "sales_order": "SAL-ORD-2026-00001"
           },
           "notice": "Payment verified and order created successfully."
@@ -5126,7 +5335,7 @@
       }
      }
     },
-    "description": "**PUBLIC PROVIDER CALLBACK**",
+    "description": "**PUBLIC PROVIDER CALLBACK**\n\nREFERENCE FIELDS (Phase 34). `reference_doctype` + `reference_name` are the CANONICAL identification of the document that was paid, and are what new client code must read -- they may be `Sales Order` or `Sales Invoice`. `sales_order` is a DEPRECATED compatibility alias kept for the deployed Angular storefront: it carries the same document NAME, which for an invoice-origin request means an invoice name under a field called `sales_order`. Never use `sales_order` to determine the source type.",
     "requestBody": {
      "required": true,
      "content": {
@@ -5147,6 +5356,17 @@
         }
        }
       }
+     }
+    },
+    "x-deprecated-response-fields": {
+     "sales_order": {
+      "status": "deprecated",
+      "replaced_by": [
+       "reference_doctype",
+       "reference_name"
+      ],
+      "reason": "carries an invoice name for an invoice-origin request; it is not a type discriminator",
+      "since": "3.15.0"
      }
     }
    }
@@ -5936,6 +6156,84 @@
         }
        }
       }
+     }
+    }
+   }
+  },
+  "/api/method/yob_storefront.api.order.get_pending_payments": {
+   "get": {
+    "summary": "get_pending_payments",
+    "description": "The signed-in customer's own payment obligations that still owe money. The Customer comes from the trusted auth context and is the only filter; a Payment Request name is not an input. No bearer token is returned.",
+    "operationId": "yob_storefront.api.order.get_pending_payments",
+    "tags": [
+     "order"
+    ],
+    "security": [
+     {
+      "sessionCookie": []
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success envelope",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PendingPaymentsResponse"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/method/yob_storefront.api.order.get_payment_link": {
+   "post": {
+    "summary": "get_payment_link",
+    "description": "Pay Now. Returns the public path for an obligation the caller's own Customer owns, rotating an expired credential on that same obligation. Answers `order_not_found` identically for a missing request and for one belonging to another Customer.",
+    "operationId": "yob_storefront.api.order.get_payment_link",
+    "tags": [
+     "order"
+    ],
+    "security": [
+     {
+      "sessionCookie": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "payment_request"
+        ],
+        "properties": {
+         "payment_request": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Success envelope",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PaymentLinkResponse"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "order_not_found -- unknown, or not this customer's"
+     },
+     "409": {
+      "description": "payment_already_processed -- nothing left to pay"
      }
     }
    }

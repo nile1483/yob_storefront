@@ -1,0 +1,231 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-11-24 09:00:00.000000",
+ "description": "Operational evidence that money was collected against a Payment Request. NOT an accounting document: it creates no Payment Entry, no Journal Entry and no GL effect.",
+ "doctype": "DocType",
+ "editable_grid": 0,
+ "engine": "InnoDB",
+ "field_order": [
+  "obligation_section",
+  "payment_request",
+  "customer",
+  "column_break_obligation",
+  "amount",
+  "currency",
+  "paid_on",
+  "collection_section",
+  "source",
+  "method",
+  "reference",
+  "column_break_collection",
+  "provider_order_id",
+  "provider_payment_id",
+  "provider_log",
+  "audit_section",
+  "status",
+  "recorded_by",
+  "notes",
+  "reversal_section",
+  "reversed_on",
+  "reversed_by",
+  "reversal_reason"
+ ],
+ "fields": [
+  {
+   "fieldname": "obligation_section",
+   "fieldtype": "Section Break",
+   "label": "Obligation"
+  },
+  {
+   "fieldname": "payment_request",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Payment Request",
+   "options": "Payment Request",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Derived from the Payment Request's party. Never accepted from a caller.",
+   "fieldname": "customer",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Customer",
+   "options": "Customer",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_obligation",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "amount",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Amount Collected",
+   "options": "currency",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "paid_on",
+   "fieldtype": "Datetime",
+   "in_list_view": 1,
+   "label": "Collected On",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "collection_section",
+   "fieldtype": "Section Break",
+   "label": "Collection"
+  },
+  {
+   "fieldname": "source",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Source",
+   "options": "Razorpay\nManual",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "description": "Instrument, e.g. UPI, Card, Net Banking, Bank Transfer, Cheque, Cash, Other. Free text because a provider reports its own vocabulary.",
+   "fieldname": "method",
+   "fieldtype": "Data",
+   "label": "Method",
+   "read_only": 1
+  },
+  {
+   "description": "Provider payment id, UTR, cheque number or similar.",
+   "fieldname": "reference",
+   "fieldtype": "Data",
+   "label": "Reference",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_collection",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "provider_order_id",
+   "fieldtype": "Data",
+   "label": "Provider Order ID",
+   "read_only": 1
+  },
+  {
+   "description": "Unique. This is the idempotency key that stops one provider payment being recorded twice.",
+   "fieldname": "provider_payment_id",
+   "fieldtype": "Data",
+   "label": "Provider Payment ID",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "provider_log",
+   "fieldtype": "Link",
+   "label": "Provider Log",
+   "options": "Razorpay Payment Log",
+   "read_only": 1
+  },
+  {
+   "fieldname": "audit_section",
+   "fieldtype": "Section Break",
+   "label": "Audit"
+  },
+  {
+   "default": "Recorded",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Recorded\nReversed",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "recorded_by",
+   "fieldtype": "Link",
+   "label": "Recorded By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "notes",
+   "fieldtype": "Small Text",
+   "label": "Notes",
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.status == \"Reversed\"",
+   "fieldname": "reversal_section",
+   "fieldtype": "Section Break",
+   "label": "Reversal"
+  },
+  {
+   "fieldname": "reversed_on",
+   "fieldtype": "Datetime",
+   "label": "Reversed On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reversed_by",
+   "fieldtype": "Link",
+   "label": "Reversed By",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reversal_reason",
+   "fieldtype": "Small Text",
+   "label": "Reversal Reason",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-11-24 09:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "yob_storefront",
+ "name": "YOB Payment Record",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager"
+  }
+ ],
+ "sort_field": "paid_on",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

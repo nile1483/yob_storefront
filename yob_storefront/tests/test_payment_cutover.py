@@ -774,8 +774,13 @@ class RazorpayInitiationCase(CutoverCase):
         created = self.pay(data["token"], "Razorpay")
         reused = self.pay(data["token"], "Razorpay")
 
+        # `reference_doctype` / `reference_name` added in Phase 34: the
+        # canonical identification of the paid document, since it may be a Sales
+        # Invoice. `sales_order` is retained as a deprecated alias, so this set
+        # grew and lost nothing -- which is what keeps the deployed SPA working.
         expected = {"payment_method", "razorpay_key", "order_id", "amount",
-                    "currency", "sales_order", "payment_request"}
+                    "currency", "reference_doctype", "reference_name",
+                    "sales_order", "payment_request"}
 
         self.assertEqual(set(created["data"]), expected)
         self.assertEqual(set(reused["data"]), expected)
@@ -908,8 +913,20 @@ class SettlementCase(CutoverCase):
 
         self.assertEqual(dict(before), dict(after))
 
-    def test_settlement_marks_paid_and_revokes_the_credential(self):
-        """The settled obligation is closed and its link stops working."""
+    def test_settlement_marks_paid_and_the_link_becomes_a_receipt(self):
+        """The settled obligation is closed, and its link stops PAYING.
+
+        CHANGED IN PHASE 34. Settlement used to destroy
+        `custom_checkout_token`, so the paid link answered
+        `checkout_token_invalid` -- an error page where a receipt belongs, and
+        nothing left for a partially collected obligation to be paid against.
+
+        The credential now survives and the replay protection moved to where it
+        belongs: the DISPLAY path renders the obligation, the PAYMENT path
+        refuses it. Both halves are asserted here, and
+        `test_backend_payment_links.PersistentStatusPageCase` covers the rest of
+        the lifecycle.
+        """
 
         cart, data, initiation, order_id, payment_id = self.paid()
 
@@ -919,13 +936,21 @@ class SettlementCase(CutoverCase):
                           "custom_checkout_token", "custom_razorpay_payment_id")
 
         self.assertEqual(row.status, "Paid")
-        self.assertIsNone(row.custom_checkout_token,
-                          "a settled obligation kept a usable payment link")
         self.assertEqual(row.custom_razorpay_payment_id, payment_id)
+        self.assertTrue(row.custom_checkout_token,
+                        "the credential is needed to render the receipt page")
 
-        # And the old link no longer resolves.
-        self.assertEqual(_error_code(self.checkout(data["token"])),
-                         "checkout_token_invalid")
+        # The link still RENDERS -- as a receipt, with no payment action.
+        page = self.checkout(data["token"])
+        self.assertNotIn("errors", page, f"the paid link stopped rendering: {page}")
+        self.assertFalse(page["data"]["state"]["is_payable"])
+        self.assertEqual(page["data"]["state"]["collection_status"], "Paid")
+        self.assertEqual(page["data"]["payment_methods"], [])
+        self.assertEqual(page["data"]["money"]["payable_now"], 0)
+
+        # And it can never PAY again.
+        replay = self.pay(data["token"], "Razorpay")
+        self.assertIn("errors", replay, "a paid link started another payment")
 
     def test_settlement_never_consults_a_cart(self):
         """Financial truth comes from PR -> Sales Order, never from a Cart."""
@@ -1062,17 +1087,31 @@ class PaymentSecurityClosureCase(CutoverCase):
                          "a second provider order was created after settlement")
         self.assertEqual(frappe.db.count("Sales Order"), so_before)
 
-    def test_revoked_token_denies_both_payment_and_page(self):
-        """Revocation is total: neither paying nor viewing survives it."""
+    def test_a_settled_token_denies_payment_while_still_rendering(self):
+        """CHANGED IN PHASE 34: the credential survives, the payability does not.
+
+        Settlement used to NULL the token, so this test asserted that neither
+        paying nor viewing survived. The link is now a persistent status page,
+        so what must be proved is the narrower and more important half: a
+        settled obligation cannot be paid again, through either entry point.
+
+        Supersession revocation is unchanged and still total -- see
+        `test_payment_lifecycle.assert_superseded`.
+        """
 
         cart, data, order_id, payment_id = self.settled()
 
-        self.assertIsNone(
+        # The credential is deliberately still there: it is what renders the
+        # receipt.
+        self.assertTrue(
             self.pr_row(data["payment_request"],
                         "custom_checkout_token").custom_checkout_token)
 
-        self.assertEqual(_error_code(self.checkout(data["token"])),
-                         "checkout_token_invalid")
+        page = self.checkout(data["token"])
+        self.assertNotIn("errors", page)
+        self.assertFalse(page["data"]["state"]["is_payable"])
+        self.assertEqual(page["data"]["payment_methods"], [])
+
         self.assertEqual(_error_code(self.pay(data["token"], "Razorpay")),
                          "checkout_token_invalid")
 

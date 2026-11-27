@@ -238,6 +238,10 @@ class RazorpayGateway(YOBGateway):
         self._persist(pr, {
             "custom_razorpay_order_id": order["id"],
             "custom_razorpay_status": order.get("status"),
+            # The amount WE asked for. Settlement compares the captured payment
+            # against this, not against `grand_total`, because a backend
+            # obligation may legitimately be collected in part.
+            "custom_provider_amount_minor": obligation.amount_minor,
         })
 
         return self._intent(obligation, order)
@@ -318,6 +322,7 @@ class RazorpayGateway(YOBGateway):
                 self._persist(pr, {
                     "custom_razorpay_order_id": order["id"],
                     "custom_razorpay_status": order.get("status"),
+                    "custom_provider_amount_minor": obligation.amount_minor,
                 })
                 return self._intent(obligation, order, reused=True)
 
@@ -414,11 +419,15 @@ class RazorpayGateway(YOBGateway):
 
     @staticmethod
     def _business_amount(obligation: Obligation) -> Decimal:
-        """The obligation in MAJOR units, for the Payments controller."""
+        """The payable amount in MAJOR units, for the Payments controller.
 
-        pr = obligation.payment_request
+        Derived from `amount_minor` rather than from `grand_total` directly, so
+        the two can never disagree: `amount_minor` is what every provider
+        response is verified against, and since Phase 34 it follows the
+        obligation's `payable_amount` when the caller supplied one.
+        """
 
-        return Decimal(str(pr.grand_total)).quantize(
+        return (Decimal(obligation.amount_minor) / Decimal(100)).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP)
 
     def _reuse_stored_order(self, obligation: Obligation, receipt: str):

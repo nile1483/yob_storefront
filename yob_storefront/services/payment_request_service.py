@@ -63,7 +63,7 @@ CLOSED_STATUSES = ("Paid", "Cancelled")
 # 1. BEARER TOKEN RESOLUTION
 # =========================================================
 
-def resolve_checkout_token(token):
+def resolve_checkout_token(token, *, allow_closed=False):
     """Resolve a checkout bearer token to its Payment Request.
 
     Returns the Payment Request document, or a ready-to-return error envelope
@@ -84,6 +84,14 @@ def resolve_checkout_token(token):
 
     A superseded Payment Request has ``custom_checkout_token = NULL`` and is
     therefore unreachable through its old credential, by construction.
+
+    ``allow_closed`` (Phase 34) exists because the public URL became a STATUS
+    page as well as a payment credential. A paid or cancelled obligation must
+    still render -- a receipt belongs where an error page used to be -- but it
+    must never be payable again. So the PAYMENT path keeps the default
+    (``allow_closed=False``) and the DISPLAY path passes True; expiry and the
+    one-exact-match rule apply either way. Payability itself is decided by
+    ``collection_service.payable_now`` under a lock, not by this function.
     """
 
     # 1 -- reject before querying.
@@ -132,7 +140,7 @@ def resolve_checkout_token(token):
     if not pr.reference_doctype or not pr.reference_name:
         return _invalid_token(status_code=HTTP_UNPROCESSABLE)
 
-    if pr.status in CLOSED_STATUSES or pr.docstatus == 2:
+    if not allow_closed and (pr.status in CLOSED_STATUSES or pr.docstatus == 2):
         return _invalid_token(status_code=HTTP_UNPROCESSABLE)
 
     return pr
@@ -351,10 +359,28 @@ def validate_sales_order_source(pr):
             status_code=HTTP_UNPROCESSABLE,
         )
 
-    if not same_money(pr.grand_total, so.grand_total):
+    # AMOUNT: strict equality for a storefront attempt, a ceiling for a backend
+    # request.
+    #
+    # A cart attempt's Sales Order IS its snapshot -- the obligation and the
+    # order are created together and must stay identical, which is what makes
+    # supersession and three-way parity meaningful. A BACKEND Sales Order is the
+    # merchant's own document and a Payment Request against it may legitimately
+    # be a deposit, so equality would forbid the normal case. What must still
+    # hold is that nobody asks for more than the order is worth.
+    from yob_storefront.services.collection_service import is_cart_origin
+
+    if is_cart_origin(pr):
+        if not same_money(pr.grand_total, so.grand_total):
+            return error_response(
+                PAYMENT_AMOUNT_MISMATCH,
+                "The order amount no longer matches this payment.",
+                status_code=HTTP_CONFLICT,
+            )
+    elif float(pr.grand_total or 0) > _document_payable_total(so) + 0.005:
         return error_response(
             PAYMENT_AMOUNT_MISMATCH,
-            "The order amount no longer matches this payment.",
+            "This payment asks for more than the order is worth.",
             status_code=HTTP_CONFLICT,
         )
 
@@ -366,6 +392,103 @@ def validate_sales_order_source(pr):
         )
 
     return so
+
+
+def _document_payable_total(doc) -> float:
+    """What the document is worth, ERPNext's way: `rounded_total or grand_total`.
+
+    Not `grand_total`. ERPNext's own `get_amount()` prefers `rounded_total`, and
+    the two genuinely differ -- a document whose grand total is 37.50 is payable
+    at 38.00 -- so a Payment Request created by the Desk action can legitimately
+    be worth MORE than `grand_total`. Comparing against `grand_total` refused
+    every rounded backend request.
+    """
+
+    return float(doc.get("rounded_total") or doc.get("grand_total") or 0)
+
+
+def validate_sales_invoice_source(pr):
+    """Is the referenced Sales Invoice still payable by this obligation?
+
+    The invoice analogue of ``validate_sales_order_source``. Returns the Sales
+    Invoice document or an error envelope.
+
+    Deliberately NOT an equality check on the amount: an invoice Payment Request
+    is normally a part payment, and the invoice's own outstanding moves
+    independently as accounting is posted. What is enforced here is identity --
+    same party, same currency, a submitted invoice that is not a credit note --
+    and that the request does not exceed the invoice. How much may be collected
+    NOW is `collection_service.payable_now`, which applies the accounting
+    ceiling separately.
+    """
+
+    if pr.reference_doctype != "Sales Invoice":
+        return error_response(
+            PAYMENT_REFERENCE_INVALID,
+            "This payment link is not valid.",
+            status_code=HTTP_UNPROCESSABLE,
+        )
+
+    if not pr.reference_name or not frappe.db.exists("Sales Invoice", pr.reference_name):
+        return error_response(
+            ORDER_NOT_FOUND,
+            "The invoice for this payment no longer exists.",
+            status_code=HTTP_NOT_FOUND,
+        )
+
+    si = frappe.get_doc("Sales Invoice", pr.reference_name)
+
+    if si.docstatus != 1:
+        # A draft invoice is not yet a receivable and a cancelled one never
+        # will be. Neither may be collected against.
+        return error_response(
+            PAYMENT_REFERENCE_INVALID,
+            "This invoice can no longer be paid.",
+            status_code=HTTP_UNPROCESSABLE,
+        )
+
+    if si.get("is_return"):
+        return error_response(
+            PAYMENT_REFERENCE_INVALID,
+            "A credit note cannot be paid.",
+            status_code=HTTP_UNPROCESSABLE,
+        )
+
+    if pr.party_type != "Customer" or pr.party != si.customer:
+        return error_response(
+            PAYMENT_REFERENCE_INVALID,
+            "This payment does not match its invoice.",
+            status_code=HTTP_UNPROCESSABLE,
+        )
+
+    if (pr.currency or None) != (si.currency or None):
+        return error_response(
+            PAYMENT_CURRENCY_MISMATCH,
+            "The invoice currency no longer matches this payment.",
+            status_code=HTTP_CONFLICT,
+        )
+
+    if float(pr.grand_total or 0) > _document_payable_total(si) + 0.005:
+        return error_response(
+            PAYMENT_AMOUNT_MISMATCH,
+            "This payment asks for more than the invoice is worth.",
+            status_code=HTTP_CONFLICT,
+        )
+
+    return si
+
+
+def validate_reference_source(pr):
+    """Validate whichever reference this obligation carries. One entry point.
+
+    Keeps the three callers -- the public page, the commitment service and
+    settlement -- from each growing their own dispatch.
+    """
+
+    if pr.reference_doctype == "Sales Invoice":
+        return validate_sales_invoice_source(pr)
+
+    return validate_sales_order_source(pr)
 
 
 def _stale(detail=None):
@@ -642,6 +765,17 @@ def _grant_processor_read(sales_order):
     )
 
 
+def rotate_credential(pr_name):
+    """Public alias of `_rotate_credential`.
+
+    Exposed for the buyer-facing Pay Now path (Phase 34J), which must be able
+    to refresh an expired credential on an obligation the caller already owns
+    without touching the obligation itself. Same narrow two-field write.
+    """
+
+    return _rotate_credential(pr_name)
+
+
 def _rotate_credential(pr_name):
     """Replace ONLY the checkout credential on an existing obligation.
 
@@ -682,3 +816,127 @@ def _new_token() -> str:
     """256 bits of URL-safe randomness. Never logged."""
 
     return secrets.token_urlsafe(32)
+
+
+# =========================================================
+# 4. GENERIC (BACKEND) PUBLIC CREDENTIAL
+# =========================================================
+
+#: How long a backend payment link stays usable. Deliberately far longer than
+#: the one-hour checkout credential: a cart attempt is a live session, while an
+#: invoice link is emailed and paid days later. Overridable per deployment.
+PUBLIC_LINK_TTL_DAYS = 30
+
+#: Reference types a backend link may be issued against. Both are members of
+#: ERPNext's own `ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST`.
+BACKEND_REFERENCES = ("Sales Order", "Sales Invoice")
+
+
+def public_link_ttl() -> timedelta:
+    days = frappe.conf.get("yob_public_link_ttl_days") or PUBLIC_LINK_TTL_DAYS
+
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = PUBLIC_LINK_TTL_DAYS
+
+    return timedelta(days=max(1, days))
+
+
+def backend_link_refusal(pr):
+    """Why this Payment Request may not have a public link, or None.
+
+    One place, so the Desk button's enablement, the server action and the tests
+    all agree about eligibility instead of each deciding for itself.
+    """
+
+    from yob_storefront.services.collection_service import (
+        is_cart_origin,
+        remaining_amount,
+    )
+
+    if is_cart_origin(pr):
+        return _("This Payment Request belongs to a storefront cart. Its link is "
+                 "issued by checkout, not here.")
+
+    if pr.docstatus == 2 or pr.status == "Cancelled":
+        return _("This Payment Request is cancelled.")
+
+    if pr.payment_request_type != "Inward":
+        return _("Only an Inward Payment Request can collect money from a customer.")
+
+    if pr.party_type != "Customer" or not pr.party:
+        return _("This Payment Request has no Customer.")
+
+    if not frappe.db.exists("Customer", pr.party):
+        return _("Customer {0} no longer exists.").format(pr.party)
+
+    if pr.reference_doctype not in BACKEND_REFERENCES:
+        return _("A public payment link is only supported for {0}.").format(
+            ", ".join(BACKEND_REFERENCES))
+
+    if not pr.reference_name or not frappe.db.exists(pr.reference_doctype, pr.reference_name):
+        return _("The {0} for this Payment Request no longer exists.").format(
+            _(pr.reference_doctype))
+
+    if frappe.db.get_value(pr.reference_doctype, pr.reference_name, "docstatus") == 2:
+        return _("{0} {1} is cancelled.").format(_(pr.reference_doctype), pr.reference_name)
+
+    if float(pr.grand_total or 0) <= 0:
+        return _("This Payment Request has no amount.")
+
+    if remaining_amount(pr) <= 0.005:
+        return _("This Payment Request has already been collected in full.")
+
+    return None
+
+
+def issue_public_credential(pr):
+    """Mint (or return) the public payment credential for a BACKEND obligation.
+
+    Deliberate, idempotent, server-side and auditable:
+
+    * **deliberate** -- nothing calls this from a document hook. A Payment
+      Request created by Data Import, by the REST API, in bulk, or by ERPNext's
+      own `make_payment_request` does NOT become publicly payable. An
+      administrator asks for a link, explicitly, once.
+    * **idempotent** -- a live credential is returned unchanged, so copying the
+      link twice cannot produce two live links for one obligation.
+    * **rotating on expiry** -- an expired credential is replaced rather than
+      revived, which keeps expiry meaningful. The administrator re-sends the
+      new link.
+    * **auditable** -- the write goes through `frappe.db.set_value`, so the
+      document's version history records who minted it and when.
+
+    Returns ``{"token": str, "created": bool}``. Refuses with a
+    ``frappe.ValidationError`` when the obligation is not eligible; callers get
+    the reason from ``backend_link_refusal`` first and should not rely on the
+    exception for flow control.
+    """
+
+    refusal = backend_link_refusal(pr)
+
+    if refusal:
+        frappe.throw(refusal, frappe.ValidationError)
+
+    # Serialise against a second administrator clicking at the same moment: the
+    # read-then-write below is exactly the race the Cart lock exists for.
+    frappe.db.get_value("Payment Request", pr.name, "name", for_update=True)
+    pr.reload()
+
+    live = pr.custom_checkout_token and (
+        not pr.custom_checkout_expiry or pr.custom_checkout_expiry > now_datetime()
+    )
+
+    if live:
+        return {"token": pr.custom_checkout_token, "created": False}
+
+    token = _new_token()
+
+    frappe.db.set_value("Payment Request", pr.name, {
+        "custom_checkout_token": token,
+        "custom_checkout_expiry": now_datetime() + public_link_ttl(),
+    })
+    frappe.clear_document_cache("Payment Request", pr.name)
+
+    return {"token": token, "created": True}

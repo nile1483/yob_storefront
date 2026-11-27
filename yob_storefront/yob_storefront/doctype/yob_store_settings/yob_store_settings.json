@@ -9,6 +9,7 @@
   "company",
   "store_name",
   "store_domain",
+  "public_base_url",
   "column_break_afqy",
   "store_logo",
   "store_defaults_section",
@@ -50,6 +51,12 @@
    "fieldname": "store_domain",
    "fieldtype": "Data",
    "label": "Store Domain"
+  },
+  {
+   "fieldname": "public_base_url",
+   "fieldtype": "Data",
+   "label": "Public Base URL",
+   "description": "Canonical customer-facing storefront origin, e.g. https://order.example.com -- scheme required, no path. Every public payment link YOB sends to a customer is built from this value. It is NOT derived from the Desk host, and it is not a security setting: YOB Application domains / allowed_origins remain the access controls. A site_config.json 'yob_public_base_url' overrides it."
   },
   {
    "fieldname": "column_break_afqy",

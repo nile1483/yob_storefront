@@ -529,17 +529,42 @@ class SourceDispatcherCase(LifecycleCase):
         self.assertNotIn("is_shippable", summary)
 
     def test_unsupported_source_is_refused(self):
+        """A reference this service does not understand is refused.
+
+        RETARGETED IN PHASE 34. This used to use `Sales Invoice`, which was
+        unsupported then and is a first-class payment source now. `Purchase
+        Order` is in ERPNext's own `ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST` but is
+        not something YOB collects against, so it is the honest stand-in for
+        "a reference with no projection".
+        """
+
         cart = self.make_cart(qty=12)
         data = self.assert_created(self.proceed())
 
         frappe.db.set_value("Payment Request", data["payment_request"], {
-            "reference_doctype": "Sales Invoice", "reference_name": "whatever"})
+            "reference_doctype": "Purchase Order", "reference_name": "whatever"})
         frappe.clear_document_cache("Payment Request", data["payment_request"])
 
         pr = frappe.get_doc("Payment Request", data["payment_request"])
 
         self.assertEqual(_error_code(payment_view.payment_summary(pr)),
                          "payment_reference_invalid")
+
+    def test_a_missing_sales_invoice_reference_is_not_found(self):
+        """Sales Invoice IS supported since Phase 34, so a missing one is a
+        not-found rather than an unsupported source."""
+
+        cart = self.make_cart(qty=12)
+        data = self.assert_created(self.proceed())
+
+        frappe.db.set_value("Payment Request", data["payment_request"], {
+            "reference_doctype": "Sales Invoice", "reference_name": "no-such-invoice"})
+        frappe.clear_document_cache("Payment Request", data["payment_request"])
+
+        pr = frappe.get_doc("Payment Request", data["payment_request"])
+
+        self.assertEqual(_error_code(payment_view.payment_summary(pr)),
+                         "order_not_found")
 
     def test_dispatcher_is_wired_into_get_checkout_data(self):
         """Phase 2B wires it: a refresh after commitment must still work.

@@ -40,7 +40,8 @@ PAYMENT_METHOD_FIELDS = (
 )
 
 
-def get_eligible_payment_methods(customer, company, amount) -> list:
+def get_eligible_payment_methods(customer, company, amount, *,
+                                 allow_internal=True, allow_gateway=True) -> list:
     """Payment methods this party may use for an order of this amount.
 
     ``customer`` and ``company`` are resolved names, never client-supplied
@@ -51,6 +52,21 @@ def get_eligible_payment_methods(customer, company, amount) -> list:
     Returns a list of dicts carrying ``PAYMENT_METHOD_FIELDS``, ordered by
     ``display_order``. Empty list when nothing is eligible -- that is a normal
     answer, not an error.
+
+    ``allow_internal`` / ``allow_gateway`` (Phase 34) narrow the answer by what
+    the OBLIGATION can support, not by a new eligibility rule:
+
+    * an internal method has no `payment_gateway` link, which is already how
+      Pay Later is recognised everywhere else. It is withheld for a backend
+      Sales Order or Sales Invoice request, where "pay later" would acknowledge
+      nothing the merchant has not already recorded;
+    * a gateway method is withheld once a provider payment has settled against
+      this Payment Request, because one Payment Request carries exactly one
+      `custom_razorpay_order_id` and a second online payment against it cannot
+      be tracked.
+
+    The caller derives both flags from the Payment Request; the assignment
+    rules themselves are untouched, so there is still one eligibility authority.
     """
 
     amount = float(amount or 0)
@@ -84,15 +100,34 @@ def get_eligible_payment_methods(customer, company, amount) -> list:
     if not eligible:
         return []
 
-    return frappe.get_all(
+    methods = frappe.get_all(
         "Payment Method",
         filters={"name": ["in", list(eligible)], "is_active": 1},
-        fields=list(PAYMENT_METHOD_FIELDS),
+        fields=list(PAYMENT_METHOD_FIELDS) + ["payment_gateway"],
         order_by="display_order asc",
     )
 
+    allowed = []
 
-def is_payment_method_eligible(payment_method, customer, company, amount) -> bool:
+    for method in methods:
+        # The gateway LINK is the dispatch key (see `resolve_gateway`); its
+        # absence is what makes a method internal.
+        is_internal = not method.get("payment_gateway")
+
+        if is_internal and not allow_internal:
+            continue
+
+        if not is_internal and not allow_gateway:
+            continue
+
+        method.pop("payment_gateway", None)
+        allowed.append(method)
+
+    return allowed
+
+
+def is_payment_method_eligible(payment_method, customer, company, amount, *,
+                               allow_internal=True, allow_gateway=True) -> bool:
     """Authoritative re-check of ONE method the client claims to have chosen.
 
     Derived from the same list rather than from a parallel predicate, so the
@@ -105,7 +140,9 @@ def is_payment_method_eligible(payment_method, customer, company, amount) -> boo
 
     return any(
         method["name"] == payment_method
-        for method in get_eligible_payment_methods(customer, company, amount)
+        for method in get_eligible_payment_methods(
+            customer, company, amount,
+            allow_internal=allow_internal, allow_gateway=allow_gateway)
     )
 
 

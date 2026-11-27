@@ -40,6 +40,10 @@ READ_ONLY = {
     "catalog.get_browse_categories",
     # Phase 25G: the same read, addressed by application route instead of slug.
     "cms.get_route_content",
+    # Phase 34J: the signed-in customer's own unpaid obligations. A read -- it
+    # computes collected/remaining from existing records and stores nothing. It
+    # deliberately returns NO bearer token, so a cached GET leaks no credential.
+    "order.get_pending_payments",
     "payment.get_checkout_data", "payment_method.get_payment_methods",
 }
 
@@ -50,7 +54,11 @@ MUTATING = {
     "cart.add_to_cart", "cart.remove_from_cart", "cart.clear_cart",
     "cart.set_cart_contact", "cart.set_cart_billing_address",
     "cart.set_cart_shipping_address", "cart.apply_coupon", "cart.remove_coupon",
-    "checkout.proceed_to_payment", "payment.verify_payment", "payment.process_payment",
+    "checkout.proceed_to_payment",
+    # Phase 34J: Pay Now. MUTATING because it may ROTATE the checkout credential
+    # on the obligation -- a state change, and one that must not be reachable
+    # without a CSRF token. It creates no new Payment Request or Sales Order.
+    "order.get_payment_link", "payment.verify_payment", "payment.process_payment",
 }
 
 GUEST = {"payment.get_checkout_data", "payment.verify_payment", "payment.process_payment"}

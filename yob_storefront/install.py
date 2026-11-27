@@ -566,6 +566,49 @@ def ensure_custom_fields():
                         "issued for. Immutable after issuance."
                     ),
                 },
+                {
+                    # Phase 34D. The amount, in provider minor units, that the
+                    # provider order was actually created for. Stored because
+                    # settlement must compare the captured payment against the
+                    # amount WE asked for -- which is `payable_now` at dispatch
+                    # and is not always `grand_total` once a manual collection
+                    # has reduced the headroom. A legacy row has none, and
+                    # settlement falls back to `grand_total` for those.
+                    "fieldname": "custom_provider_amount_minor",
+                    "label": "Provider Amount (minor units)",
+                    "fieldtype": "Int",
+                    "insert_after": "custom_provider_claim_at",
+                    "read_only": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "Amount the provider order was created for, in the "
+                        "provider's smallest currency unit. Set once, before the "
+                        "provider call."
+                    ),
+                },
+                {
+                    # The Desk panel. A Section Break anchored on the
+                    # `transaction_details` Section Break lands immediately after
+                    # the amount/currency/outstanding block -- money first, then
+                    # YOB's collection view of it. See the note in the Customer
+                    # panel about `Meta.sort_fields` and anchor choice.
+                    "fieldname": "custom_yob_payment_section",
+                    "label": "YOB Payment",
+                    "fieldtype": "Section Break",
+                    "insert_after": "transaction_details",
+                    "collapsible": 0,
+                },
+                {
+                    "fieldname": "custom_yob_payment_panel",
+                    "label": "YOB Payment",
+                    "fieldtype": "HTML",
+                    "insert_after": "custom_yob_payment_section",
+                    "description": (
+                        "YOB collection status, payment link and collection "
+                        "history. Rendered from the Payment Request and its YOB "
+                        "Payment Records; stores nothing and posts no accounting."
+                    ),
+                },
             ]
         },
         ignore_validate=True,
