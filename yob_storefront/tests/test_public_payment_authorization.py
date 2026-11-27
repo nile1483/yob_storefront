@@ -145,10 +145,16 @@ class GuestCommitmentCase(CutoverCase):
         response = self.pay(data["token"], "Razorpay")
 
         self.assertIsNone(_error_code(response), f"unexpected: {response}")
+
+        # `reference_doctype` / `reference_name` added in Phase 34: the
+        # canonical identification of the paid document, since it may be a Sales
+        # Invoice. `sales_order` is retained as a deprecated alias, so this set
+        # grew and lost nothing -- which is what keeps the deployed SPA working.
         self.assertEqual(
             set(response["data"]),
             {"payment_method", "razorpay_key", "order_id", "amount",
-             "currency", "sales_order", "payment_request"})
+             "currency", "reference_doctype", "reference_name",
+             "sales_order", "payment_request"})
 
     def test_pay_later_as_guest(self):
         cart, data = self.started()
