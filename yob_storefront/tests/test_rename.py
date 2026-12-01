@@ -192,6 +192,13 @@ class TestEndpointProtection(unittest.TestCase):
         # explicit DTO, and it grants Guest no DocType permission. Customer-
         # scoped blocks are excluded by type before projection.
         "get_public_page",
+        # Phase 35B. The SHELL around that page: merchant branding, and the one
+        # menu the merchant designated public. Both are reads of content the
+        # merchant chose to publish, both project explicit DTOs, and neither
+        # grants Guest any DocType permission. The authenticated `get_config`
+        # and `get_menu` keep their application gate untouched.
+        "get_public_config",
+        "get_public_menu",
     }
     # Desk-internal endpoint authorized by standard Frappe DocType permissions.
     #: Desk-only endpoints. They serve the Frappe Desk (link queries, tree

@@ -31,6 +31,8 @@ READ_ONLY = {
     # Public page read (Phase 35A). Reads a published page and projects it;
     # stores nothing, and unlike `cms.get_page` it prices nothing either.
     "cms.get_public_page",
+    # Public shell reads (Phase 35B). Branding fields, and one designated menu.
+    "cms.get_public_config", "cms.get_public_menu",
     # Storefront runtime reads (Phase 25C). `get_page` prices any Product Grid
     # through the existing catalogue service into throwaway in-memory Sales
     # Orders, exactly as `get_items` does; nothing is stored.
@@ -65,13 +67,15 @@ MUTATING = {
 }
 
 #: Every guest-reachable endpoint. The three payment routes are authorised by a
-#: checkout TOKEN; `cms.get_public_page` (Phase 35A) is the one route with no
-#: credential at all, because a published legal page is public by the merchant's
-#: own decision. It is a read, it projects an explicit DTO, and it grants Guest
-#: no DocType permission.
+#: checkout TOKEN; the `cms.get_public_*` routes carry no credential at all,
+#: because a published page and the merchant's own shell are public by the
+#: merchant's decision. Each is a read, each projects an explicit DTO, and none
+#: grants Guest any DocType permission.
 GUEST = {
     "payment.get_checkout_data", "payment.verify_payment", "payment.process_payment",
     "cms.get_public_page",
+    # Phase 35B: the signed-out shell around that page.
+    "cms.get_public_config", "cms.get_public_menu",
 }
 
 

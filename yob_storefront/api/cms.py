@@ -14,8 +14,22 @@ from yob_storefront.api.response import (
     success_response,
 )
 from yob_storefront.utils.context import STOREFRONT_APP, get_storefront_customer
-from yob_storefront.utils.store import get_store_settings
+from yob_storefront.utils.store import get_store_settings, public_logo_url
 from yob_storefront.utils.cache import STORE_CONFIG_CACHE
+
+
+#: The ONLY `YOB Store Settings` fields an unauthenticated visitor may see.
+#:
+#: Each is merchant branding that is already published on every page the
+#: storefront renders -- a logo, a shop name, a footer line, and the KEY of the
+#: menu the merchant chose to put in the footer. Nothing here describes a
+#: customer, a price, a warehouse, a company's accounting setup or a payment
+#: capability, which is why the authenticated `get_config` keeps the rest.
+#:
+#: Adding a field here publishes it to the whole internet. That is the decision
+#: this tuple exists to make explicit, and a test pins the set.
+PUBLIC_CONFIG_FIELDS = ("store_name", "store_logo", "footer_copyright",
+                        "footer_menu")
 
 
 # ---------------- CONFIG ----------------
@@ -34,8 +48,13 @@ def get_config(auth_context=None):
     try:
         settings = get_store_settings()
 
-        # logo_url = get_url(settings.get("store_logo")) if settings.get("store_logo") else None
-        logo_url = settings.get("store_logo") if settings.get("store_logo") else None
+        # Published through the SHARED rule, so the authenticated and public
+        # shells cannot disagree about which logo is safe to show. A stored
+        # value that never passed document validation -- a legacy row, a Data
+        # Import, a direct database write -- is dropped here rather than
+        # trusted. Blank stays blank, and the client falls back to its own
+        # wordmark either way.
+        logo_url = public_logo_url(settings.get("store_logo"))
 
         data = {
             "company": settings.get("company"),
@@ -151,6 +170,119 @@ def get_page(slug=None, auth_context=None):
 
     except Exception:
         return server_error("Get Page Error", "Failed to load the page")
+
+
+# ---------------- PUBLIC STOREFRONT SHELL ----------------
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])
+@yob_api
+def get_public_config():
+    """Merchant branding for the SIGNED-OUT storefront shell (Phase 35B).
+
+    WHY THIS EXISTS
+    ---------------
+    `cms.get_config` is gated by `require_application(STOREFRONT_APP)` and must
+    stay that way: it carries the company, the default warehouse, the price
+    list, the currency and the payment configuration, none of which belongs to
+    an anonymous visitor. But a public page -- `/pages/privacy-policy`, and the
+    sign-in screen -- still has to render the merchant's own shell, and before
+    this endpoint it could not, so those pages lost the logo, the footer line
+    and the footer navigation.
+
+    So the authenticated contract is untouched and this is a SEPARATE, strictly
+    smaller projection: the four branding fields in `PUBLIC_CONFIG_FIELDS` and
+    nothing else, built key by key rather than from `as_dict()`, so a field
+    added to the DocType later cannot appear here by accident.
+
+    `footer_menu` is a menu KEY, not a tree. Resolving it is
+    `cms.get_public_menu`'s job, exactly as the authenticated shell resolves
+    `get_config`'s key through `cms.get_menu`.
+    """
+
+    try:
+        settings = get_store_settings()
+
+        data = {field: (settings.get(field) or None)
+                for field in PUBLIC_CONFIG_FIELDS}
+
+        # The one field that is an attachment rather than text. Re-checked at
+        # publication because this response is read by anyone on the internet.
+        data["store_logo"] = public_logo_url(data["store_logo"])
+
+        return success_response(data, notice="Public store config loaded")
+
+    except Exception:
+        return server_error("Get Public Store Config API",
+                            "Failed to load store config")
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])
+@yob_api
+def get_public_menu(menu_key=None):
+    """One menu the merchant has PUBLISHED TO THE PUBLIC, for the signed-out shell.
+
+    WHY NOT JUST OPEN `cms.get_menu`
+    --------------------------------
+    `cms.get_menu` is application-gated and answers for ANY enabled menu. Taking
+    its authorisation away would publish the header menu -- the merchant's whole
+    category navigation -- to anyone who guessed a key, which is a larger change
+    than the footer needs.
+
+    So this endpoint reuses the same resolver and the same DTO, and narrows WHICH
+    menus it will answer for: only a menu the merchant has explicitly designated
+    public, which today means the one selected as `YOB Store Settings.footer_menu`.
+    The caller still passes a key -- the client proposes, the server authorises --
+    and anything else is refused.
+
+    Everything else is the existing projection, unchanged: enabled menu, enabled
+    items, enabled parents, destinations that still resolve, merchant ordering,
+    public slugs only, and an unpublished Storefront Page silently dropped rather
+    than advertised. A key that is not public, a disabled menu and a menu that
+    does not exist all answer the same `menu_not_found`, so this cannot be used
+    to enumerate which menus a merchant has.
+    """
+
+    if not menu_key:
+        return error_response(
+            VALIDATION_FAILED, "Menu key is required.", field="menu_key",
+            status_code=HTTP_UNPROCESSABLE)
+
+    try:
+        from yob_storefront.services.navigation_service import get_menu_tree
+
+        if menu_key not in public_menu_keys():
+            # Deliberately the same refusal a disabled or missing menu gets.
+            return error_response(
+                MENU_NOT_FOUND, "Menu not found.", field="menu_key",
+                status_code=HTTP_NOT_FOUND)
+
+        menu, items = get_menu_tree(menu_key)
+
+        if not menu:
+            return error_response(
+                MENU_NOT_FOUND, "Menu not found.", field="menu_key",
+                status_code=HTTP_NOT_FOUND)
+
+        return success_response(
+            {"key": menu.menu_key, "label": menu.menu_name, "items": items},
+            notice="Menu loaded")
+
+    except Exception:
+        return server_error("Get Public Menu Error", "Failed to load the menu")
+
+
+def public_menu_keys() -> set:
+    """Which menus an anonymous visitor may resolve.
+
+    One rule, in one place: a menu is public because the merchant PUT IT IN THE
+    PUBLIC SHELL, never because a client asked for it. Today the storefront has
+    exactly one such slot, so this is the configured footer menu; a second
+    public slot becomes one more entry here and nothing else changes.
+    """
+
+    settings = get_store_settings()
+
+    return {key for key in (settings.get("footer_menu"),) if key}
 
 
 # ---------------- PUBLIC PAGES ----------------

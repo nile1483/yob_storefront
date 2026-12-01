@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "YOB Storefront & Auth API \u2014 frontend contract",
-  "version": "3.16.0",
+  "version": "3.17.0",
   "description": "Frappe RPC API. Every response is wrapped by Frappe in an outer `message` object; inside is the YOB envelope (`data` plus optional `notice`/`meta` on success, `errors[]` on failure). There is no `success` boolean: branch on HTTP status, then `errors[0].code`.\n\nAuthenticated storefront endpoints need the HttpOnly `sid` cookie and, for non-GET, `X-Frappe-CSRF-Token`.\n\nThe three payment endpoints are PUBLIC. `/payment/<token>` requires NO storefront session: `get_checkout_data` and `process_payment` are authorized by the checkout token, and `verify_payment` by Razorpay's HMAC signature. Do not place them behind a session guard.\n\nSee FRONTEND-CONTRACT.md for prose that this document cannot fully express."
  },
  "servers": [
@@ -6025,6 +6025,88 @@
      },
      "4XX": {
       "description": "`page_not_found` (404) -- unknown OR unpublished. `validation_failed` (422) -- no slug given.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/method/yob_storefront.api.cms.get_public_config": {
+   "get": {
+    "summary": "get_public_config",
+    "operationId": "yob_storefront.api.cms.get_public_config",
+    "tags": [
+     "cms"
+    ],
+    "security": [
+     {}
+    ],
+    "description": "**PUBLIC (GUEST)**\n\nMerchant branding for the SIGNED-OUT storefront shell -- the frame around `cms.get_public_page`, and the sign-in screen.\n\nThis is NOT a public `cms.get_config`. That endpoint keeps its storefront application gate and is unchanged: it carries the company, warehouse, currency, price list and payment configuration, none of which belongs to an anonymous visitor. This is a separate, strictly smaller projection built field by field, so a field added to `YOB Store Settings` later cannot appear here by accident.\n\nExactly four keys, always present, each `null` when unconfigured:\n\n* `store_name`\n* `store_logo` -- a site-relative path such as `/files/logo.png`. A private File is refused at save, so it can never be published here\n* `footer_copyright` -- returned exactly as typed; a `{year}` token is left literal for the client to resolve\n* `footer_menu` -- a `menu_key`, NOT a menu tree. Resolve it through `cms.get_public_menu`",
+    "responses": {
+     "200": {
+      "description": "Success envelope.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Success"
+        },
+        "example": {
+         "message": {
+          "data": {
+           "footer_copyright": "\u00a9 {year} Example Trading Co. All rights reserved.",
+           "footer_menu": "footer",
+           "store_logo": "/files/logo.png",
+           "store_name": "Example Store"
+          },
+          "notice": "Public store config loaded"
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/method/yob_storefront.api.cms.get_public_menu": {
+   "get": {
+    "summary": "get_public_menu",
+    "operationId": "yob_storefront.api.cms.get_public_menu",
+    "tags": [
+     "cms"
+    ],
+    "security": [
+     {}
+    ],
+    "description": "**PUBLIC (GUEST)**\n\nOne menu the merchant has PUBLISHED TO THE PUBLIC, for the signed-out shell. Same resolver, same response shape and same publishing rules as `cms.get_menu`, so one client renderer serves both shells.\n\n`cms.get_menu` is unchanged and still application-gated. It answers for ANY enabled menu, so opening it would publish the merchant's whole category navigation to anyone who guessed a key. This endpoint instead narrows WHICH menus it will answer for: only a menu the merchant has explicitly designated public, which today means the one selected as `YOB Store Settings.footer_menu` and returned by `cms.get_public_config`. The client proposes a key and the server authorises it.\n\nA key that is not public, a disabled menu and a menu that does not exist all answer the same `menu_not_found`, so this cannot be used to enumerate a merchant's menus. Unpublished Storefront Page destinations are dropped rather than advertised, exactly as in the authenticated menu.",
+    "parameters": [
+     {
+      "name": "menu_key",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "example": "footer"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Success envelope. Identical shape to `cms.get_menu`.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/MenuResponse"
+        }
+       }
+      }
+     },
+     "4XX": {
+      "description": "`menu_not_found` (404) -- not public, disabled OR unknown. `validation_failed` (422) -- no key given.",
       "content": {
        "application/json": {
         "schema": {

@@ -55,6 +55,17 @@ class BrandingBase(unittest.TestCase):
         frappe.clear_cache()
         return doc
 
+    def attachment(self, name, private=0):
+        """A REAL File row, because publication now verifies the attachment."""
+
+        return frappe.get_doc({
+            "doctype": "File", "file_name": name, "is_private": private,
+            "content": "not-really-an-image",
+        }).insert(ignore_permissions=True)
+
+    def public_logo(self, name="p35-logo.png"):
+        return self.attachment(name).file_url
+
     def make_menu(self, key, enabled=1):
         return frappe.get_doc({
             "doctype": "YOB Storefront Menu", "menu_key": key,
@@ -95,6 +106,14 @@ class BrandingBase(unittest.TestCase):
         frappe.clear_cache()
         return inspect.unwrap(self.cms.get_public_page)(slug=slug)
 
+    def public_config(self):
+        frappe.clear_cache()
+        return inspect.unwrap(self.cms.get_public_config)()
+
+    def public_menu(self, key):
+        frappe.clear_cache()
+        return inspect.unwrap(self.cms.get_public_menu)(menu_key=key)
+
     @staticmethod
     def payload(response):
         return response["data"]
@@ -122,10 +141,10 @@ class StoreLogoCase(BrandingBase):
                           "a duplicate logo field was added beside store_logo")
 
     def test_the_configured_logo_reaches_clients_through_get_config(self):
-        self.set_settings(store_logo="/files/p35-logo.png")
+        logo = self.public_logo()
+        self.set_settings(store_logo=logo)
 
-        self.assertEqual(self.payload(self.config())["store_logo"],
-                         "/files/p35-logo.png")
+        self.assertEqual(self.payload(self.config())["store_logo"], logo)
 
     def test_the_published_logo_is_a_site_relative_path(self):
         """No absolute production host is stored or returned.
@@ -134,7 +153,7 @@ class StoreLogoCase(BrandingBase):
         another domain, and it is exactly what `public_base_url` exists for.
         """
 
-        self.set_settings(store_logo="/files/p35-logo.png")
+        self.set_settings(store_logo=self.public_logo("p35-relative.png"))
         logo = self.payload(self.config())["store_logo"]
 
         self.assertTrue(logo.startswith("/"))
@@ -479,3 +498,359 @@ class PublicPageBoundaryCase(BrandingBase):
         self.assertFalse(
             frappe.has_permission("YOB Storefront Page", "read"),
             "Guest gained generic read on storefront pages")
+
+
+# =========================================================
+# PUBLIC STOREFRONT SHELL (Phase 35B)
+# =========================================================
+
+class PublicConfigCase(BrandingBase):
+    """The signed-out shell gets branding, and strictly nothing else."""
+
+    APPROVED = {"store_name", "store_logo", "footer_copyright", "footer_menu"}
+
+    #: Everything the AUTHENTICATED config carries that a visitor must not see.
+    AUTHENTICATED_ONLY = ("company", "default_warehouse", "default_currency",
+                          "default_price_list", "default_terms_page",
+                          "default_privacy_page", "allow_guest_purchase",
+                          "allowed_payment_modes", "store_domain")
+
+    def test_a_guest_can_read_the_public_config(self):
+        self.set_settings(store_name="Shayona Technology")
+
+        frappe.set_user("Guest")
+        self.addCleanup(frappe.set_user, "Administrator")
+
+        response = inspect.unwrap(self.cms.get_public_config)()
+
+        self.assertEqual(self.payload(response)["store_name"], "Shayona Technology")
+
+    def test_a_guest_still_cannot_read_the_authenticated_config(self):
+        """`get_config` keeps its application gate; this phase did not widen it."""
+
+        import ast
+        import pathlib
+
+        source = (pathlib.Path(frappe.get_app_path("yob_storefront"))
+                  / "api" / "cms.py").read_text()
+
+        by_name = {n.name: n for n in ast.parse(source).body
+                   if isinstance(n, ast.FunctionDef)}
+
+        protected = [ast.unparse(d) for d in by_name["get_config"].decorator_list]
+
+        self.assertTrue(any("require_application" in d for d in protected),
+                        "the authenticated config lost its application gate")
+        self.assertFalse(any("allow_guest" in d for d in protected),
+                         "the authenticated config became guest-accessible")
+
+        public = [ast.unparse(d) for d in by_name["get_public_config"].decorator_list]
+
+        self.assertTrue(any("allow_guest=True" in d for d in public))
+        self.assertFalse(any("require_application" in d for d in public))
+
+    def test_the_key_set_is_exactly_the_approved_fields(self):
+        self.set_settings(store_name="Shayona Technology",
+                          footer_copyright="© {year} Shayona Technology.",
+                          store_logo=self.public_logo("p35b-keyset.png"))
+
+        self.assertEqual(set(self.payload(self.public_config())), self.APPROVED)
+
+    def test_no_authenticated_only_field_leaks(self):
+        """Named one by one, so adding a field to the DocType cannot slip out."""
+
+        payload = self.payload(self.public_config())
+
+        for field in self.AUTHENTICATED_ONLY:
+            self.assertNotIn(field, payload,
+                             f"{field} leaked to the public shell")
+
+    def test_the_public_projection_is_explicit_not_a_doc_dump(self):
+        """A new Store Settings field must not appear here by accident."""
+
+        from yob_storefront.api import cms
+
+        self.assertEqual(set(cms.PUBLIC_CONFIG_FIELDS), self.APPROVED)
+
+        payload = self.payload(self.public_config())
+
+        for leaked in ("name", "owner", "creation", "modified", "modified_by",
+                       "doctype", "docstatus", "idx", "public_base_url",
+                       "cart_expiry", "allowed_payment_methods"):
+            self.assertNotIn(leaked, payload, f"Desk/internal field {leaked} leaked")
+
+    def test_the_public_logo_matches_the_authenticated_one(self):
+        self.set_settings(store_logo=self.public_logo("p35b-match.png"))
+
+        self.assertEqual(self.payload(self.public_config())["store_logo"],
+                         self.payload(self.config())["store_logo"])
+
+    def test_a_private_logo_can_never_reach_the_public_shell(self):
+        """Phase 35A refuses it at save, so it cannot be published here."""
+
+        private = frappe.get_doc({
+            "doctype": "File", "file_name": "p35b-private.png",
+            "is_private": 1, "content": "not-really-an-image",
+        }).insert(ignore_permissions=True)
+
+        with self.assertRaises(frappe.ValidationError):
+            self.set_settings(store_logo=private.file_url)
+
+        self.assertIsNone(self.payload(self.public_config())["store_logo"])
+
+    def test_blank_settings_publish_null_and_stay_safe(self):
+        self.set_settings(store_logo=None, footer_copyright=None, footer_menu=None)
+
+        payload = self.payload(self.public_config())
+
+        self.assertEqual(set(payload), self.APPROVED)
+        for field in ("store_logo", "footer_copyright", "footer_menu"):
+            self.assertIsNone(payload[field])
+
+    def test_guest_gains_no_permission_on_store_settings(self):
+        roles = {p.role for p in frappe.get_meta(SETTINGS).permissions}
+
+        self.assertNotIn("Guest", roles)
+        self.assertEqual(roles, {"System Manager"},
+                         "the Store Settings roles changed")
+
+
+class PublicMenuCase(BrandingBase):
+    """One designated menu, resolved by the existing projection."""
+
+    def footer_with_items(self, key="p35b-footer"):
+        menu = self.make_menu(key)
+        page = self.make_page("privacy-policy", title="Privacy Policy")
+
+        self.make_node(menu.name, "Privacy Policy", "Storefront Page",
+                       storefront_page=page.name, sequence=0)
+        self.make_node(menu.name, "About Us", "External URL",
+                       external_url="/about", sequence=1)
+
+        self.set_settings(footer_menu=menu.name)
+        return menu
+
+    def test_a_guest_can_resolve_the_designated_footer_menu(self):
+        self.footer_with_items()
+
+        frappe.set_user("Guest")
+        self.addCleanup(frappe.set_user, "Administrator")
+
+        response = inspect.unwrap(self.cms.get_public_menu)(menu_key="p35b-footer")
+        data = self.payload(response)
+
+        self.assertEqual(data["key"], "p35b-footer")
+        self.assertEqual([i["label"] for i in data["items"]],
+                         ["Privacy Policy", "About Us"])
+
+    def test_item_order_is_the_merchants(self):
+        menu = self.make_menu("p35b-footer")
+        for sequence, label in enumerate(("Privacy Policy", "Terms & Conditions",
+                                          "About Us", "Contact Us")):
+            self.make_node(menu.name, label, "External URL",
+                           external_url=f"/{sequence}", sequence=sequence)
+        self.set_settings(footer_menu=menu.name)
+
+        labels = [i["label"] for i in self.payload(self.public_menu("p35b-footer"))["items"]]
+
+        self.assertEqual(
+            labels,
+            ["Privacy Policy", "Terms & Conditions", "About Us", "Contact Us"])
+
+    def test_the_response_is_the_existing_menu_dto(self):
+        """Same shape as `cms.get_menu`, so one renderer serves both shells."""
+
+        self.footer_with_items()
+
+        public = self.payload(self.public_menu("p35b-footer"))
+        authenticated = self.payload(self.menu("p35b-footer"))
+
+        self.assertEqual(public, authenticated)
+        self.assertEqual(set(public), {"key", "label", "items"})
+
+        destination = public["items"][0]["destination"]
+        self.assertEqual(set(destination),
+                         {"type", "target", "href", "external", "open_in_new_tab"})
+
+    def test_no_raw_doctype_fields_are_published(self):
+        self.footer_with_items()
+
+        item = self.payload(self.public_menu("p35b-footer"))["items"][0]
+
+        for leaked in ("name", "owner", "creation", "modified", "doctype", "parent",
+                       "menu", "storefront_page", "link_page", "lft", "rgt",
+                       "parent_yob_storefront_menu_item", "item_type"):
+            self.assertNotIn(leaked, item, f"raw field {leaked} leaked")
+
+    def test_an_unpublished_page_item_is_not_advertised(self):
+        menu = self.make_menu("p35b-footer")
+        draft = self.make_page("draft-policy", enabled=0)
+        self.make_node(menu.name, "Draft Policy", "Storefront Page",
+                       storefront_page=draft.name)
+        self.set_settings(footer_menu=menu.name)
+
+        self.assertEqual(self.payload(self.public_menu("p35b-footer"))["items"], [])
+
+    def test_a_disabled_menu_fails_safely(self):
+        menu = self.make_menu("p35b-footer", enabled=0)
+        self.set_settings(footer_menu=menu.name)
+
+        self.assertEqual(self.error_code(self.public_menu("p35b-footer")),
+                         "menu_not_found")
+
+    def test_an_unknown_menu_fails_safely(self):
+        self.footer_with_items()
+
+        self.assertEqual(self.error_code(self.public_menu("no-such-menu")),
+                         "menu_not_found")
+
+    def test_a_menu_the_merchant_did_not_publish_is_refused(self):
+        """The header menu is not public merely because its key was guessed."""
+
+        header = self.make_menu("p35b-header")
+        self.make_node(header.name, "Catalog", "Catalog")
+        self.footer_with_items()
+
+        refusal = self.public_menu("p35b-header")
+
+        self.assertEqual(self.error_code(refusal), "menu_not_found")
+
+        # Indistinguishable from a menu that does not exist: this endpoint
+        # cannot be used to discover which menus a merchant has.
+        unknown = self.public_menu("no-such-menu")
+        self.assertEqual(refusal["errors"][0]["detail"],
+                         unknown["errors"][0]["detail"])
+
+        # ...while the authenticated shell still resolves it normally.
+        self.assertEqual(self.payload(self.menu("p35b-header"))["key"], "p35b-header")
+
+    def test_a_missing_key_is_a_validation_error(self):
+        self.assertEqual(self.error_code(self.public_menu(None)), "validation_failed")
+
+    def test_no_guest_permission_on_menu_or_page_doctypes(self):
+        for doctype in ("YOB Storefront Menu", "YOB Storefront Menu Item",
+                        "YOB Storefront Page"):
+            roles = {p.role for p in frappe.get_meta(doctype).permissions}
+            self.assertNotIn("Guest", roles, f"Guest can read {doctype} directly")
+
+    def test_the_authenticated_menu_endpoint_keeps_its_gate(self):
+        import ast
+        import pathlib
+
+        source = (pathlib.Path(frappe.get_app_path("yob_storefront"))
+                  / "api" / "cms.py").read_text()
+
+        node = next(n for n in ast.parse(source).body
+                    if isinstance(n, ast.FunctionDef) and n.name == "get_menu")
+
+        decorators = [ast.unparse(d) for d in node.decorator_list]
+
+        self.assertTrue(any("require_application" in d for d in decorators))
+        self.assertFalse(any("allow_guest" in d for d in decorators))
+
+
+# =========================================================
+# PUBLICATION-TIME LOGO SAFETY (Phase 35A.1)
+# =========================================================
+
+class LogoPublicationCase(BrandingBase):
+    """The save-time guard cannot see legacy data; publication can.
+
+    `YOBStoreSettings.validate_store_logo()` runs on SAVE, so it never sees a
+    value written straight to the table -- a row predating the guard, a Data
+    Import, a `db.set_value`, or a restored backup. A real probe proved such a
+    value was republished verbatim to anonymous visitors, disclosing the path of
+    a private attachment. These tests pin the second boundary that closes it.
+    """
+
+    PRIVATE_PATH = "/private/files/p35-legacy-secret.png"
+
+    def store_without_validation(self, value):
+        """Write past the ORM, exactly as the legacy cases do."""
+
+        frappe.db.set_value(SETTINGS, SETTINGS, "store_logo", value,
+                            update_modified=False)
+        frappe.clear_cache()
+        self.addCleanup(self._restore_logo)
+
+    def _restore_logo(self):
+        frappe.db.set_value(SETTINGS, SETTINGS, "store_logo", None,
+                            update_modified=False)
+        frappe.clear_cache()
+
+    def test_a_private_path_written_directly_is_not_published_publicly(self):
+        self.store_without_validation(self.PRIVATE_PATH)
+
+        self.assertIsNone(self.payload(self.public_config())["store_logo"])
+
+    def test_the_same_private_path_is_not_published_to_authenticated_callers(self):
+        """One rule, both shells -- they cannot disagree about what is safe."""
+
+        self.store_without_validation(self.PRIVATE_PATH)
+
+        self.assertIsNone(self.payload(self.config())["store_logo"])
+
+    def test_a_private_file_is_rejected_even_when_its_url_looks_public(self):
+        """The path is not the only evidence; the File row is consulted too.
+
+        A `File` marked private whose `file_url` sits under `/files/` cannot be
+        caught by a prefix check, so the row itself decides.
+        """
+
+        sneaky = self.attachment("p35-looks-public.png", private=1)
+        frappe.db.set_value("File", sneaky.name, "file_url",
+                            "/files/p35-looks-public.png", update_modified=False)
+        frappe.clear_cache()
+
+        self.store_without_validation("/files/p35-looks-public.png")
+
+        self.assertIsNone(self.payload(self.public_config())["store_logo"])
+        self.assertIsNone(self.payload(self.config())["store_logo"])
+
+    def test_a_valid_public_attachment_is_returned_unchanged_by_both(self):
+        logo = self.public_logo("p35-valid-public.png")
+        self.set_settings(store_logo=logo)
+
+        self.assertEqual(self.payload(self.public_config())["store_logo"], logo)
+        self.assertEqual(self.payload(self.config())["store_logo"], logo)
+        self.assertTrue(logo.startswith("/files/"))
+
+    def test_blank_configuration_remains_supported(self):
+        self.set_settings(store_logo=None)
+
+        self.assertIsNone(self.payload(self.public_config())["store_logo"])
+        self.assertIsNone(self.payload(self.config())["store_logo"])
+
+    def test_the_helper_rejects_everything_it_cannot_verify(self):
+        """Allow-list, not deny-list: unverifiable means not published."""
+
+        from yob_storefront.utils.store import public_logo_url
+
+        for value in (
+            None, "", "   ",
+            "/private/files/secret.png",            # private by path
+            "/files/no-such-file-row.png",          # unverified: no File row
+            "https://evil.example/logo.png",        # external URL
+            "//evil.example/logo.png",              # scheme-relative
+            "/home/frappe/sites/logo.png",          # filesystem path
+            "../../private/files/secret.png",       # traversal
+            "logo.png",                             # bare name
+            12345,                                  # not a string
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(public_logo_url(value))
+
+    def test_the_save_time_guard_is_still_in_place(self):
+        """Two boundaries, not one replacing the other."""
+
+        from yob_storefront.yob_storefront.doctype.yob_store_settings import (
+            yob_store_settings)
+
+        self.assertTrue(
+            hasattr(yob_store_settings.YOBStoreSettings, "validate_store_logo"),
+            "the Phase 35A save-time guard was removed")
+
+        private = self.attachment("p35-still-guarded.png", private=1)
+
+        with self.assertRaises(frappe.ValidationError):
+            self.set_settings(store_logo=private.file_url)

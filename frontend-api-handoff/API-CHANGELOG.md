@@ -10,6 +10,57 @@ Where nothing changed, nothing is listed.
 
 ---
 
+## 0. A public storefront shell (OpenAPI 3.17.0)
+
+**Additive.** Two new guest endpoints. Nothing existing changed, and neither
+`cms.get_config` nor `cms.get_menu` was weakened.
+
+### The gap this closes
+
+3.16.0 made a published page readable by an anonymous visitor
+(`cms.get_public_page`), but the SHELL around it still was not: `cms.get_config`
+and `cms.get_menu` both require storefront application access, so a signed-out
+`/pages/privacy-policy` rendered with no merchant logo, no footer copyright and
+no footer menu.
+
+### `cms.get_public_config` -- branding for the signed-out shell
+
+```jsonc
+{"store_name":"Example Store",
+ "store_logo":"/files/logo.png",
+ "footer_copyright":"© {year} Example Trading Co. All rights reserved.",
+ "footer_menu":"footer"}
+```
+
+Exactly those four keys, each `null` when unconfigured. It is **not** a public
+`get_config`: the authenticated endpoint keeps its gate and keeps carrying the
+company, warehouse, currency, price list and payment configuration, none of
+which is published here.
+
+**FRONTEND ACTION.** Use it for the signed-out shell and the sign-in screen.
+Keep using `cms.get_config` once the buyer is authenticated -- it still carries
+everything the transactional storefront needs.
+
+### `cms.get_public_menu` -- the designated public menu
+
+```
+GET /api/method/yob_storefront.api.cms.get_public_menu?menu_key=footer
+```
+
+**OLD** -- `cms.get_menu` is the only menu endpoint and is application-gated, so
+an anonymous shell could render no navigation at all.
+**CURRENT** -- a guest sibling with the identical response shape and publishing
+rules, narrowed to the menus the merchant has explicitly designated public
+(today: the one selected as the footer menu). `cms.get_menu` is untouched and
+still answers for any enabled menu to an authenticated caller.
+**FRONTEND ACTION.** Pass the `footer_menu` key from `get_public_config`
+straight to it. One renderer serves both shells, because the DTO is the same.
+
+A key that is not public, a disabled menu and a menu that does not exist all
+answer the same `menu_not_found`, so do not branch on the difference.
+
+---
+
 ## 0. Branding, footer and public pages (OpenAPI 3.16.0)
 
 **Additive.** Nothing existing changed.

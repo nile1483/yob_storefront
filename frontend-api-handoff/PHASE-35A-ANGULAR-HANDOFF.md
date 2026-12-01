@@ -1,12 +1,34 @@
-# Phase 35A — Angular handoff: branding, footer and public pages
+# Phase 35 — Angular handoff: branding, footer and public pages
 
-**Backend baseline:** `yob_storefront` Phase 35A (on top of `0ba1f4d`)
-**OpenAPI:** `3.15.0` → **`3.16.0`** (additive only)
-**Angular baseline:** `52302b9` — unchanged by this phase; no Angular file was touched.
+**Backend baseline:** `yob_storefront` Phase 35A + 35B (on top of `0ba1f4d`)
+**OpenAPI:** `3.15.0` → `3.16.0` (35A) → **`3.17.0`** (35B) — additive only
+**Angular baseline:** `52302b9` — no Angular file was touched by either phase.
 
 Everything here is **additive and backward compatible**. A storefront that
 ignores all of it behaves exactly as it does today, and every new setting is
 blank on an unconfigured site.
+
+---
+
+## 0. Which endpoints, for which shell
+
+This is the decision that matters, and 35B exists because it was missing.
+`cms.get_config` and `cms.get_menu` require storefront application access, so a
+signed-out page could not render the merchant's own shell at all.
+
+| | **Authenticated shell** | **Anonymous / public shell** |
+| --- | --- | --- |
+| Branding | `cms.get_config` | `cms.get_public_config` |
+| Menus | `cms.get_menu` (any enabled menu) | `cms.get_public_menu` (designated menus only) |
+| Page content | `cms.get_page` | `cms.get_public_page` |
+
+**Nothing on the left changed.** `cms.get_config` and `cms.get_menu` keep their
+application gate and their full responses; the public column is a separate, and
+strictly smaller, projection. Switch columns on whether a storefront session
+exists, not on which route you are rendering.
+
+Where a public page is viewed BY a signed-in buyer, either column works. Prefer
+the authenticated one so the buyer keeps the shell they already have.
 
 ---
 
@@ -23,6 +45,34 @@ blank on an unconfigured site.
 ```
 
 Both are `null` when the merchant has configured nothing.
+
+### `cms.get_public_config` — the same branding, for a visitor (35B)
+
+```
+GET /api/method/yob_storefront.api.cms.get_public_config
+```
+
+```jsonc
+{
+  "store_name":       "Shayona Technology",
+  "store_logo":       "/files/logo.png",
+  "footer_copyright": "© {year} Shayona Technology. All rights reserved.",
+  "footer_menu":      "footer"
+}
+```
+
+**Exactly** those four keys, always present, each `null` when unconfigured, and
+every value identical in meaning to the authenticated `get_config`. It carries
+none of the other config fields — no company, warehouse, currency, price list,
+payment configuration or domain — and that is deliberate, not an oversight.
+
+### `cms.get_public_menu` — the designated public menu (35B)
+
+```
+GET /api/method/yob_storefront.api.cms.get_public_menu?menu_key=footer
+```
+
+Same response shape and publishing rules as `cms.get_menu`. See §2c.
 
 ### `cms.get_public_page` — new, and the only guest endpoint without a token
 
@@ -48,15 +98,18 @@ Same response shape as the existing `cms.get_page`:
 
 ### 2a. Logo — probably nothing
 
-`store_logo` already exists in `get_config` and already ships a **site-relative**
-path (`/files/...`). If the header still renders a bundled asset, switch it to
-`config.store_logo` and keep the bundled logo as the fallback when it is `null`.
+`store_logo` already exists in `get_config` — and now in `get_public_config`
+too, with the same value — and already ships a **site-relative** path
+(`/files/...`). If the header still renders a bundled asset, switch it to
+`store_logo` from whichever config the current shell loaded, and keep the
+bundled logo as the fallback when it is `null`.
 Do not prefix it with an origin: it is same-origin by design, which is what lets
 one build serve any deployment.
 
 ### 2b. Footer copyright
 
-Render `config.footer_copyright` when it is non-null. **The storefront resolves
+Render `footer_copyright` when it is non-null (same field and semantics in
+both config endpoints). **The storefront resolves
 `{year}`** — the backend returns the string exactly as the merchant typed it and
 will never substitute a date:
 
@@ -68,16 +121,26 @@ Render nothing when it is null. Do not invent a default copyright line.
 
 ### 2c. Footer menu
 
-`config.footer_menu` is a **`menu_key`**, not a docname. Pass it straight to the
-menu endpoint you already use for the header:
+`footer_menu` is a **`menu_key`**, not a docname, and it comes from whichever
+config endpoint the current shell used. Pass it straight to the matching menu
+endpoint:
 
 ```
-GET /api/method/yob_storefront.api.cms.get_menu?menu_key={config.footer_menu}
+authenticated:  GET …cms.get_menu?menu_key={config.footer_menu}
+anonymous:      GET …cms.get_public_menu?menu_key={public_config.footer_menu}
 ```
 
-There is no footer-specific menu API, and the response is the identical menu
-tree you already render. Skip the call when `footer_menu` is null, and render no
-footer menu if it answers `menu_not_found` (that is how a merchant disables it).
+There is no footer-specific menu MODEL, and both responses are the identical
+menu tree you already render — one renderer serves both. Skip the call when
+`footer_menu` is null, and render no footer menu if it answers `menu_not_found`
+(that is how a merchant disables it).
+
+`get_public_menu` answers only for menus the merchant designated public — today
+the one selected as the footer menu. It is deliberately NOT a public
+`get_menu`: opening that endpoint would publish the whole category navigation
+to anyone who guessed a key. A key that is not public, a disabled menu and an
+unknown menu all answer the same `menu_not_found`, so do not branch on the
+difference.
 
 The agreed footer presentation — **top level only, horizontal, centred, no
 dropdown** — is entirely Angular's. The backend returns the same nested tree as
@@ -127,8 +190,9 @@ renders through both will legitimately show fewer blocks to a visitor.
 
 ## 3. What did NOT change
 
-* `cms.get_page`, `cms.get_menu`, `cms.get_route_content` — untouched, same
-  authentication, same shapes.
+* `cms.get_config`, `cms.get_page`, `cms.get_menu`, `cms.get_route_content` —
+  untouched by both phases: same authentication, same shapes. 35B added public
+  siblings beside them rather than weakening any of them.
 * The `ContentBlock` union, `section_style`, `content_width` — unchanged.
 * The Menu Item destination model — `Storefront Page` was already a destination
   type; no new type was added.
