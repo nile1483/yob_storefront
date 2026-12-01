@@ -86,23 +86,36 @@ backend for a flattened shape.
 
 ### 2d. Public legal / information pages
 
-This is the real work. Two decisions are yours, because the backend deliberately
-stores no routes:
+This is the real work. One decision is already made; the other is which endpoint
+to call.
 
-**Route shape.** A `storefront_page` destination projects
-`{ type: "storefront_page", target: "<slug>", href: null }`. `href` is null on
-purpose — the backend has never owned the SPA's page route. Today the SPA maps
-that to `/pages/:slug`. For `/privacy-policy` and `/terms-and-conditions` to be
-the real URLs, Angular either:
+**Route shape — decided: `/pages/:slug`.** A `storefront_page` destination
+projects `{ type: "storefront_page", target: "<slug>", href: null }`. `href` is
+null on purpose — the backend has never owned the SPA's page route, and `target`
+is the **page slug only**:
 
-* **(recommended)** routes `storefront_page` targets at the root, `/:slug`, so a
-  merchant-created page is reachable at whatever slug they chose and nothing is
-  hardcoded; or
-* keeps `/pages/:slug` and accepts `/pages/privacy-policy`.
+```
+target = "privacy-policy"   ->   navigate to /pages/privacy-policy
+```
 
-Either way **do not hardcode the two legal slugs** — they are ordinary
-merchant-managed pages, and the merchant may add more (About Us, Contact Us,
-Shipping Policy) with no backend or frontend change.
+Angular builds the `/pages/` prefix; the backend does not store it, so the route
+can change without a data migration. The namespace is unchanged from Phase 25C.
+
+```
+/pages/privacy-policy
+/pages/terms-and-conditions
+/pages/about-us
+```
+
+**Do not introduce a generic root `/:slug` route in this phase.** A root
+catch-all is broader than necessary and would compete with existing and future
+storefront paths — products, categories, account, orders, payment and other
+reserved routes — forcing a reserved-word list that the explicit `/pages/`
+namespace makes unnecessary.
+
+**Do not hardcode Privacy Policy or Terms & Conditions as special cases.** Every
+Storefront Page uses this one mechanism, so a merchant may add About Us, Contact
+Us or Shipping Policy with no backend or frontend change.
 
 **Which endpoint.** Call `get_public_page` when the visitor may be anonymous
 (which is the whole point of a privacy policy), and keep using `get_page` only
