@@ -231,7 +231,16 @@ def get_pending_payments(auth_context=None):
             "party_type": "Customer",
             "party": customer,
             "docstatus": ["<", 2],
-            "status": ["not in", ("Paid", "Cancelled")],
+            # ERPNext's own cancellation value, which it writes with `db_set`
+            # on discard without submitting, so `docstatus` alone would miss it.
+            #
+            # `Paid` left this filter in Phase 36A.1: it was a value YOB wrote
+            # onto ERPNext's field during settlement, and a SQL filter cannot
+            # see collected money anyway. Whether anything is still owed is
+            # decided below by `is_collectible` -- the SAME gate `get_payment_link`
+            # applies when the buyer presses Pay Now, so the list and the button
+            # can no longer disagree.
+            "status": ["!=", "Cancelled"],
         },
         fields=["name", "reference_doctype", "reference_name", "grand_total",
                 "currency", "creation", "transaction_date", "custom_cart",
@@ -245,10 +254,17 @@ def get_pending_payments(auth_context=None):
     pending = []
 
     for row in rows:
-        summary = collection_summary(frappe._dict(row))
-
-        if summary["remaining_amount"] <= 0.005:
+        # AUTHORITATIVE, and deliberately not `summary["payable_now"]`:
+        # `collection_summary` zeroes that for an EXPIRED credential, and an
+        # expired link is exactly what this list exists to let its owner rotate.
+        # `is_collectible` ignores expiry and asks the three questions that
+        # matter -- the obligation is not Paid or Cancelled, YOB still has money
+        # to collect, and ERPNext's accounting ceiling still permits collecting
+        # it.
+        if not is_collectible(row):
             continue
+
+        summary = collection_summary(row)
 
         pending.append({
             "payment_request": row.name,

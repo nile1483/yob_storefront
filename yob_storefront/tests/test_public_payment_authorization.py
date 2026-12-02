@@ -32,6 +32,9 @@ from unittest.mock import patch
 
 import frappe
 
+from yob_storefront.services.payment_request_service import (
+    resolve_checkout_token,
+)
 from yob_storefront.tests.test_payment_cutover import CutoverCase
 from yob_storefront.tests.test_payment_lifecycle import _error_code
 
@@ -316,15 +319,107 @@ class TokenIsNotASessionCase(CutoverCase):
 
         self.as_guest()
 
-        with self.assertRaises(frappe.ValidationError):
-            ensure_payment_request_committed(token=data["token"])
+        # THE MECHANISM MOVED AGAIN IN PHASE 36A.1, and earlier is better.
+        #
+        # `resolve_checkout_token` now closes a token by CALCULATION
+        # (`derived_status`) instead of by ERPNext's native status, and
+        # `reference_cancelled()` has always treated a missing reference
+        # document as cancelled. So a destroyed snapshot is refused at token
+        # resolution with an error envelope, rather than raising a
+        # ValidationError deeper inside the commitment.
+        #
+        # This closes a real inconsistency: the public page already reported
+        # `collection_status = "Cancelled"` for such an obligation while the
+        # same token still resolved for payment. What this test exists to prove
+        # is unchanged and asserted below -- a Guest-driven failure leaves the
+        # Cart open and the obligation uncommitted.
+        response = ensure_payment_request_committed(token=data["token"])
 
+        self.assertEqual(_error_code(response), "checkout_token_invalid",
+                         "a destroyed snapshot was still accepted for commitment")
+
+        # NO SIDE EFFECTS. The only missing Sales Order is the one this test
+        # deleted; the refusal itself neither created nor removed anything.
         self.assertEqual(frappe.db.count("Sales Order"), so_before - 1,
                          "the failed commitment created or removed an order of its own")
         self.assertEqual(frappe.db.get_value("Cart", cart.name, "status"), "Draft")
+        self.assertIsNone(frappe.db.get_value("Cart", cart.name, "sales_order"),
+                          "the refused commitment linked an order to the Cart")
         self.assertIsNone(
             self.pr_row(data["payment_request"], "custom_committed_at").custom_committed_at,
             "the obligation was committed despite the refusal")
+        self.assertEqual(
+            frappe.db.count("YOB Payment Record",
+                            {"payment_request": data["payment_request"]}), 0,
+            "the refused commitment recorded a collection")
+
+    def test_rollback_still_clean_when_the_commitment_itself_fails(self):
+        """Genuine commitment-time rollback, as Guest.
+
+        The companion to the test above, and the reason it exists separately.
+        Phase 36A.1 moved the destroyed-snapshot case to an EARLY refusal at
+        token resolution, which no longer exercises `_commit_cart`'s savepoint
+        at all. Rollback coverage must not quietly thin out with it, so this
+        test fails INSIDE the commitment instead.
+
+        The lever is `_assert_financial_identity`: the attempt's Sales Order is
+        made to disagree with its Payment Request. That is a real
+        commitment-time failure -- the same class as a disabled Customer, an
+        India Compliance rule or a stock rule, all of which raise after the
+        token has legitimately resolved -- and `_commit_cart` must roll back to
+        its savepoint, leaving the Cart open and the obligation uncommitted.
+
+        The Sales Order corruption is written directly because it stands in for
+        a recalculation disagreement, which cannot be produced on demand through
+        the normal path; what is under test is the rollback, not how the
+        disagreement arose.
+        """
+
+        from yob_storefront.services.commitment_service import (
+            ensure_payment_request_committed,
+        )
+
+        cart, data = self.started()
+        so_before = frappe.db.count("Sales Order")
+
+        issued = self.pr_row(data["payment_request"], "reference_name").reference_name
+        total = frappe.db.get_value("Sales Order", issued, "grand_total")
+
+        # The snapshot still EXISTS and is still Draft, so the token resolves
+        # and the commitment is genuinely entered.
+        frappe.db.set_value("Sales Order", issued, "grand_total",
+                            float(total) + 100, update_modified=False)
+        frappe.clear_document_cache("Sales Order", issued)
+
+        self.as_guest()
+
+        resolved = resolve_checkout_token(data["token"])
+        self.assertFalse(_error_code(resolved) if isinstance(resolved, dict) else None,
+                         "the token was refused before the commitment was reached")
+
+        with self.assertRaises(frappe.ValidationError):
+            ensure_payment_request_committed(token=data["token"])
+
+        # Rolled back to the savepoint: nothing created, nothing closed.
+        self.assertEqual(frappe.db.count("Sales Order"), so_before,
+                         "the failed commitment created or removed an order")
+        self.assertEqual(frappe.db.get_value("Cart", cart.name, "status"), "Draft",
+                         "the Cart was closed by a failed commitment")
+        self.assertIsNone(frappe.db.get_value("Cart", cart.name, "sales_order"),
+                          "the failed commitment linked an order to the Cart")
+        self.assertIsNone(
+            self.pr_row(data["payment_request"], "custom_committed_at").custom_committed_at,
+            "the obligation was committed despite the failure")
+
+        # And the projection did not start claiming Awaiting Payment, which is
+        # what commitment would have made it.
+        from yob_storefront.services import collection_service as cs
+
+        self.assertNotEqual(
+            frappe.db.get_value("Payment Request", data["payment_request"],
+                                cs.COLLECTION_STATUS_FIELD),
+            cs.AWAITING_PAYMENT,
+            "a rolled-back commitment left the projection claiming one")
 
 
 if __name__ == "__main__":

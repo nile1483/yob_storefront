@@ -251,9 +251,20 @@ class OnlinePaymentBoundaryCase(CutoverCase):
 
         self.assertEqual(cs.derived_status(pr), cs.PAID)
         self.assertEqual(cs.remaining_amount(pr), 0)
-        # And ERPNext's own field agrees, because a cart attempt always asks for
-        # the whole obligation.
-        self.assertEqual(pr.status, "Paid")
+        # IN YOB TERMS ONLY (Phase 36A.1). The payment-safety assertions above
+        # are untouched -- the obligation is Paid and nothing remains -- but
+        # settlement no longer writes ERPNext's native field. "Paid in YOB" is a
+        # statement about collected evidence, not about accounting, and the
+        # native status is now exactly what ERPNext's own lifecycle left there.
+        self.assertNotEqual(
+            pr.status, "Paid",
+            "settlement wrote ERPNext's native status, which YOB does not own")
+        self.assertEqual(
+            pr.status,
+            frappe.db.get_value("Payment Request", pr.name, "status"),
+            "the in-memory native status drifted from the stored row")
+        # The Desk-facing projection is what carries the collection state.
+        self.assertEqual(pr.get(cs.COLLECTION_STATUS_FIELD), cs.PAID)
 
     def test_a_failed_signature_records_no_collection(self):
         cart, data, initiation, order_id, payment_id = self.paid()

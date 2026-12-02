@@ -19,10 +19,10 @@ from yob_storefront.api.response import (
 )
 from yob_storefront.integrations.razorpay import client as razorpay_client
 from yob_storefront.services.collection_service import (
-    PAID,
-    PARTIALLY_PAID,
-    derived_status,
+    TOLERANCE,
+    payable_now,
     record_provider_collection,
+    remaining_amount,
 )
 from yob_storefront.services.payment_request_service import (
     validate_reference_source,
@@ -230,35 +230,6 @@ def get_payment_request_by_razorpay_order_id(razorpay_order_id):
 # =========================================================
 
 
-def _native_status_after_collection(pr) -> str:
-    """ERPNext's `status` value that matches what YOB has actually collected.
-
-    Mapped from the DERIVED collection status rather than asserted, so the
-    native field cannot claim `Paid` for an obligation only part of which was
-    collected. Only these two values are ever written here: everything else in
-    ERPNext's vocabulary belongs to ERPNext's own flows.
-    """
-
-    pr.reload()
-
-    status = derived_status(pr)
-
-    if status == PAID:
-        return "Paid"
-
-    if status == PARTIALLY_PAID:
-        return "Partially Paid"
-
-    # A verified capture that leaves the obligation neither paid nor partially
-    # paid should be impossible. Say so loudly rather than inventing a status.
-    frappe.log_error(
-        f"{pr.name} settled a verified payment but derives status {status}",
-        "YOB Collection Status Integrity",
-    )
-
-    return "Partially Paid"
-
-
 def process_success_payment(
     razorpay_order_id,
     razorpay_payment_id,
@@ -281,8 +252,12 @@ def process_success_payment(
     it, so it is deliberately not added and is reported as a gap instead.
 
     What settlement does: record the Razorpay Payment Log, stamp the provider
-    fields and mode of payment on the Payment Request, mark it Paid, and revoke
-    its checkout credential.
+    fields and mode of payment on the Payment Request, and leave the checkout
+    credential alive so the paid link can serve a receipt.
+
+    It does NOT write ERPNext's native `status` (Phase 36A.1). What the
+    obligation has collected is `YOB Payment Record` evidence, calculated by
+    `collection_service.derived_status`; the native field stays ERPNext's own.
     """
 
     log = None
@@ -312,10 +287,12 @@ def process_success_payment(
     # -------------------------------------------------
     # Pre-2B this guard read `pr.status == "Paid"` -- but nothing in the app
     # ever set that status, so it never fired and a repeated verification
-    # created a SECOND Sales Order. Settlement now marks the obligation Paid,
-    # which makes the guard real, and the provider payment id distinguishes a
-    # replay of the same payment from a different payment against an obligation
-    # that is already settled.
+    # created a SECOND Sales Order. Phase 2B made the guard real by WRITING that
+    # status here; Phase 36A.1 makes it real without writing anything ERPNext
+    # owns. The provider payment id distinguishes a replay of the same payment
+    # from a different payment, and the authoritative collection calculation
+    # answers whether anything is left to collect at all. See
+    # `_already_settled`.
     settled = _already_settled(pr, razorpay_payment_id)
 
     if settled is not None:
@@ -431,8 +408,8 @@ def process_success_payment(
         status="Received"
     )
 
-    # ONE collection record, before the status is written -- so the status can
-    # be DERIVED from recorded money rather than asserted.
+    # ONE collection record. It is the evidence the collection status is
+    # DERIVED from, rather than a status being asserted anywhere.
     #
     # Idempotent on the provider payment id, with a UNIQUE index behind it, so a
     # retried callback, a duplicate webhook or a browser refresh can never
@@ -451,12 +428,6 @@ def process_success_payment(
     # Narrow field updates, never pr.save(): a whole-document save on an issued
     # Payment Request rewrites grand_total and currency from whatever the
     # in-memory document holds. This was the last such save in the payment path.
-    #
-    # The native `status` keeps ERPNext's own vocabulary rather than a YOB state
-    # machine, and is now TRUE to what was collected: a provider order created
-    # for part of a backend obligation settles it to `Partially Paid`, not to
-    # `Paid`. For a storefront attempt -- which always asks for the whole
-    # obligation -- this is `Paid`, exactly as before.
     values = {
         "transaction_date": frappe.utils.today(),
         "mode_of_payment": "Razorpay",
@@ -464,8 +435,20 @@ def process_success_payment(
         "custom_razorpay_signature": razorpay_signature,
         "custom_razorpay_status": payment["status"],
         "custom_razorpay_response": frappe.as_json(payment),
-        "status": _native_status_after_collection(pr),
     }
+
+    # NO NATIVE `status` WRITE (Phase 36A.1). Settlement used to map the derived
+    # collection status onto ERPNext's own field here. That made YOB a writer of
+    # a field ERPNext owns, and it made the replay guard below circular -- it
+    # trusted a value this very function had asserted. ERPNext's native status
+    # now follows only ERPNext's own lifecycle (submission, Payment Entry
+    # references, cancellation, discard); YOB's collection state lives in
+    # `YOB Payment Record` rows, is calculated by
+    # `collection_service.derived_status`, and is projected for Desk filtering
+    # by the Phase 36A hooks in `payments/collection_status_hooks.py`.
+    #
+    # Manual collection and manual reversal never wrote it either, so both
+    # collection paths now follow one status policy.
 
     # THE CREDENTIAL SURVIVES (Phase 34). It used to be destroyed here, which
     # made the paid link answer `checkout_token_invalid` -- an error page where a
@@ -507,18 +490,53 @@ def process_success_payment(
 def _already_settled(pr, razorpay_payment_id):
     """Converge on the settled result, or refuse a second payment. Else None.
 
-    Two distinct cases, which must not be conflated:
+    AUTHORITATIVE EVIDENCE ONLY (Phase 36A.1)
+    -----------------------------------------
+    This guard used to open with ``pr.status != "Paid"`` -- ERPNext's native
+    field, which settlement itself had written a few lines earlier. The check
+    was therefore circular: it trusted an assertion YOB had made rather than
+    evidence YOB could prove, and it would have gone silently inert the moment
+    that writer was removed. Both questions are now answered from the
+    authoritative sources:
 
-    * the SAME provider payment is being verified again (callback retry, user
-      refresh, duplicate webhook) -- return the settled result unchanged;
-    * a DIFFERENT payment arrives for an obligation already settled -- refuse,
-      because paying twice must never be silently absorbed.
+    * ``custom_razorpay_payment_id`` is the IDENTITY of the one online
+      settlement this obligation has already taken -- server-written, read-only
+      and unique to a provider payment;
+    * ``remaining_amount`` and ``payable_now`` are the authoritative collection
+      and accounting-ceiling calculations, the same pair that gates dispatch in
+      ``api.payment.process_payment``.
+
+    Three cases, which must not be conflated:
+
+    1. the SAME provider payment is being verified again -- a callback retry, a
+       browser refresh, a duplicate webhook. Return the settled result
+       unchanged. Checked FIRST, so a replay converges whatever else has moved
+       since;
+    2. a DIFFERENT payment arrives against an obligation that has already taken
+       one online settlement -- refuse. One successful Razorpay settlement per
+       Payment Request remains the rule; online installments are not supported
+       in this phase;
+    3. a payment arrives against an obligation with nothing left to collect --
+       refuse, because paying twice must never be silently absorbed. This case
+       now covers two situations the native status could not describe
+       reliably: an obligation filled by a MANUAL collection since the provider
+       order was created, and one whose reference was settled in accounting
+       (the `payable_now` ceiling, which is what made ERPNext write `Paid` in
+       the first place). Previously the first of those reached
+       `record_provider_collection` and died inside the headroom validation as
+       an unexpected fault; it is now a clean refusal.
+
+    What this function never does is decide that money MAY be taken. It only
+    refuses or converges, and the stored Desk projection of the collection
+    status is not consulted anywhere in it -- nor anywhere else in this module.
+    `test_collection_status_projection` enforces that with a source scan, which
+    is why the field is not named here.
     """
 
-    if pr.status != "Paid" and not pr.custom_razorpay_payment_id:
-        return None
+    stored_payment_id = pr.get("custom_razorpay_payment_id")
 
-    if pr.custom_razorpay_payment_id == razorpay_payment_id:
+    # 1 -- replay of the same provider payment.
+    if stored_payment_id and stored_payment_id == razorpay_payment_id:
         return success_response(
             {
                 # The same canonical pair, so a REPLAYED settlement answers the
@@ -536,8 +554,20 @@ def _already_settled(pr, razorpay_payment_id):
             notice="Payment already processed."
         )
 
-    return error_response(
-        PAYMENT_ALREADY_PROCESSED,
-        "This payment request has already been paid.",
-        status_code=HTTP_CONFLICT,
-    )
+    # 2 -- a different payment against an obligation already settled online.
+    if stored_payment_id:
+        return error_response(
+            PAYMENT_ALREADY_PROCESSED,
+            "This payment request has already been paid.",
+            status_code=HTTP_CONFLICT,
+        )
+
+    # 3 -- nothing left to collect, by calculation rather than by label.
+    if remaining_amount(pr) <= TOLERANCE or payable_now(pr) <= TOLERANCE:
+        return error_response(
+            PAYMENT_ALREADY_PROCESSED,
+            "This payment request has already been paid.",
+            status_code=HTTP_CONFLICT,
+        )
+
+    return None

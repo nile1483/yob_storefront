@@ -867,8 +867,9 @@ class SettlementCase(CutoverCase):
         response = self.verify(order_id, payment_id)
 
         self.assertEqual(_error_code(response), "payment_amount_mismatch")
-        self.assertNotEqual(
-            self.pr_row(data["payment_request"], "status").status, "Paid")
+        self.assert_not_collected(
+            data["payment_request"],
+            "an amount mismatch recorded a collection")
 
     def test_currency_mismatch_refuses_settlement(self):
         """23."""
@@ -895,8 +896,9 @@ class SettlementCase(CutoverCase):
         response = self.verify(order_id, payment_id, signature="forged")
 
         self.assertEqual(_error_code(response), "payment_signature_invalid")
-        self.assertNotEqual(
-            self.pr_row(data["payment_request"], "status").status, "Paid")
+        self.assert_not_collected(
+            data["payment_request"],
+            "a forged signature recorded a collection")
 
     def test_settlement_does_not_mutate_the_obligation_amount(self):
         """26. No post-issuance financial mutation on the successful path."""
@@ -935,7 +937,18 @@ class SettlementCase(CutoverCase):
         row = self.pr_row(data["payment_request"], "status",
                           "custom_checkout_token", "custom_razorpay_payment_id")
 
-        self.assertEqual(row.status, "Paid")
+        # "Paid" means PAID IN YOB TERMS. Phase 36A.1 stopped settlement writing
+        # ERPNext's native field, so the obligation's state is asserted against
+        # the authority instead -- which is what the rest of this test exercises
+        # through `state.collection_status` and `money.payable_now` anyway.
+        from yob_storefront.services import collection_service as _cs
+
+        self.assertEqual(
+            _cs.derived_status(
+                frappe.get_doc("Payment Request", data["payment_request"])),
+            _cs.PAID)
+        self.assertNotEqual(row.status, "Paid",
+                            "settlement wrote a field ERPNext owns")
         self.assertEqual(row.custom_razorpay_payment_id, payment_id)
         self.assertTrue(row.custom_checkout_token,
                         "the credential is needed to render the receipt page")
@@ -1072,8 +1085,13 @@ class PaymentSecurityClosureCase(CutoverCase):
 
         cart, data, order_id, payment_id = self.settled()
 
-        self.assertEqual(self.pr_row(data["payment_request"], "status").status,
-                         "Paid")
+        # The precondition is that the obligation IS settled. Since Phase 36A.1
+        # that is a YOB collection fact, not ERPNext's native label.
+        from yob_storefront.services import collection_service as _cs
+
+        pr = frappe.get_doc("Payment Request", data["payment_request"])
+        self.assertEqual(_cs.derived_status(pr), _cs.PAID)
+        self.assertEqual(_cs.remaining_amount(pr), 0)
 
         orders_before = len(self.fake.orders)
         so_before = frappe.db.count("Sales Order")
@@ -1158,8 +1176,9 @@ class PaymentSecurityClosureCase(CutoverCase):
         forged = self.verify(row.custom_razorpay_order_id, "pay_FORGED",
                              signature="not-the-real-signature")
         self.assertEqual(_error_code(forged), "payment_signature_invalid")
-        self.assertNotEqual(
-            self.pr_row(data["payment_request"], "status").status, "Paid")
+        self.assert_not_collected(
+            data["payment_request"],
+            "a forged signature on a reused order recorded a collection")
 
     # ---------------------------------------------------------- 13
 

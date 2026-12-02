@@ -193,6 +193,32 @@ class LifecycleCase(unittest.TestCase):
     def pr_row(self, name, *fields):
         return frappe.db.get_value("Payment Request", name, list(fields), as_dict=True)
 
+    def assert_not_collected(self, pr_name, why):
+        """No collection evidence exists against this obligation.
+
+        Phase 36A.1. These sites used to assert `status != "Paid"` on ERPNext's
+        native field. YOB no longer writes that field, so the old form would
+        pass for any reason at all -- including a settlement that HAD recorded
+        the money. The assertion is therefore moved onto the authoritative
+        evidence it was always standing in for.
+        """
+
+        import frappe as _frappe
+
+        from yob_storefront.services import collection_service as _cs
+
+        self.assertEqual(
+            _frappe.db.count("YOB Payment Record", {"payment_request": pr_name}),
+            0, why)
+
+        pr = _frappe.get_doc("Payment Request", pr_name)
+
+        self.assertEqual(_cs.collected_amount(pr), 0, why)
+        self.assertNotEqual(_cs.derived_status(pr), _cs.PAID, why)
+        self.assertEqual(_frappe.db.get_value(
+            "Payment Request", pr_name, "custom_razorpay_payment_id") or None,
+            None, why)
+
     def assert_created(self, response):
         data = response["data"]
         self.assertTrue(data["token"])

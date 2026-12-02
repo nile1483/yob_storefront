@@ -55,8 +55,15 @@ from yob_storefront.services.payment_source import cart_payment_snapshot, finger
 #: How long an issued checkout credential stays usable.
 CHECKOUT_TOKEN_TTL = timedelta(hours=1)
 
-#: A Payment Request in one of these states is no longer a usable obligation.
-CLOSED_STATUSES = ("Paid", "Cancelled")
+# CLOSED_STATUSES = ("Paid", "Cancelled") was removed in Phase 36A.1.
+#
+# `Paid` in that tuple was a value YOB WROTE onto ERPNext's native field during
+# provider settlement, so every check built on it was really a check on YOB's
+# own assertion. Both of its readers now ask the authoritative calculation
+# instead -- `_is_closed` below, and the collection filter in
+# `_usable_candidates`. ERPNext's `Cancelled`, which ERPNext genuinely owns, is
+# still honoured; `derived_status` folds it in along with `docstatus == 2` and a
+# cancelled reference document.
 
 
 # =========================================================
@@ -140,10 +147,42 @@ def resolve_checkout_token(token, *, allow_closed=False):
     if not pr.reference_doctype or not pr.reference_name:
         return _invalid_token(status_code=HTTP_UNPROCESSABLE)
 
-    if not allow_closed and (pr.status in CLOSED_STATUSES or pr.docstatus == 2):
+    if not allow_closed and _is_closed(pr):
         return _invalid_token(status_code=HTTP_UNPROCESSABLE)
 
     return pr
+
+
+def _is_closed(pr) -> bool:
+    """Is this obligation past taking money, by CALCULATION rather than label?
+
+    Phase 36A.1. This replaced `pr.status in CLOSED_STATUSES or pr.docstatus
+    == 2`, whose `Paid` member YOB wrote itself during settlement.
+    `UNCOLLECTIBLE_STATUSES` is the same pair -- `(Paid, Cancelled)` -- but
+    `derived_status` decides `Paid` from RECORDED MONEY, legacy pre-record
+    provider evidence included, so removing the native writer cannot reopen a
+    paid obligation. It also folds in `docstatus == 2`, ERPNext's own native
+    `Cancelled`, and a cancelled reference document, which the native tuple
+    missed entirely.
+
+    Credential EXPIRY is deliberately not asked about here. It is checked
+    separately, above, because it closes the credential and not the obligation.
+
+    This is a cheap early gate, not the authorization. `process_payment`
+    re-decides payability under a row lock against `payable_now` after this
+    resolver returns, and `_already_settled` refuses again at settlement.
+
+    Imported inside the function, as `backend_link_refusal` already does:
+    `collection_service` is the leaf of this dependency and must stay free to
+    be imported by anything.
+    """
+
+    from yob_storefront.services.collection_service import (
+        UNCOLLECTIBLE_STATUSES,
+        derived_status,
+    )
+
+    return derived_status(pr) in UNCOLLECTIBLE_STATUSES
 
 
 def _invalid_token(status_code=HTTP_NOT_FOUND):
@@ -584,7 +623,7 @@ def _usable_candidates(cart):
       obligation and is never a candidate, so changing a Cart cannot supersede
       one.
     * Same party as the Cart.
-    * Not closed, not cancelled.
+    * Not cancelled, and nothing collected against it yet.
     * ``custom_checkout_token`` actually set. A revoked (superseded, or paid)
       Payment Request is history: it must never be selected as the current
       obligation. ``["is", "set"]`` renders as ``!= ''`` without COALESCE, so
@@ -592,9 +631,24 @@ def _usable_candidates(cart):
 
     An EXPIRED credential is still a candidate: expiry kills the credential,
     not the obligation, so it stays eligible for rotation.
+
+    THE "NOTHING COLLECTED" RULE IS CALCULATED, NOT A SQL LABEL (Phase 36A.1).
+    The native `status not in ("Paid", "Cancelled")` filter that used to carry
+    it depended on YOB writing `Paid` itself. It also could not have been
+    trusted once that writer was gone: Phase 34 deliberately stopped revoking
+    the checkout credential on payment, so a collected attempt keeps its token
+    and would otherwise still match every SQL condition here. The rows are
+    cart-scoped and therefore few, so the collection calculation runs in Python
+    over them -- it cannot be expressed in SQL, because collected money lives in
+    `YOB Payment Record` rows plus derived legacy provider evidence.
     """
 
-    return frappe.get_all(
+    from yob_storefront.services.collection_service import (
+        TOLERANCE,
+        collected_amount,
+    )
+
+    rows = frappe.get_all(
         "Payment Request",
         filters={
             # Selected by `custom_cart`, not by the reference: since Phase 32C
@@ -609,17 +663,26 @@ def _usable_candidates(cart):
             "party_type": "Customer",
             "party": cart.customer,
             "docstatus": ["<", 2],
-            "status": ["not in", list(CLOSED_STATUSES)],
+            # ERPNext's own cancellation value, which it writes with `db_set`
+            # on discard without submitting. `docstatus` alone would miss that.
+            "status": ["!=", "Cancelled"],
             "custom_checkout_token": ["is", "set"],
         },
         fields=[
             "name", "grand_total", "currency", "custom_source_fingerprint",
             "custom_checkout_token", "custom_checkout_expiry", "creation",
             "reference_name",
+            # Read for the collection calculation below, never for selection:
+            # `legacy_provider_collection` needs the provider fields and the
+            # transaction date to value a pre-record Razorpay payment.
+            "transaction_date", "custom_razorpay_order_id",
+            "custom_razorpay_payment_id",
         ],
         order_by="creation asc, name asc",
         ignore_permissions=True,
     )
+
+    return [row for row in rows if collected_amount(row) <= TOLERANCE]
 
 
 def _select_matching(candidates, cart, current_fingerprint):

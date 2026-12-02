@@ -130,7 +130,9 @@ class EndpointPreflightCase(CutoverCase):
         self.assertEqual(pr.custom_cart, cart.name)
         self.assertIsNone(pr.custom_committed_at,
                           "preflight failure committed the obligation")
-        self.assertNotEqual(pr.status, "Paid")
+        self.assert_not_collected(
+            data["payment_request"],
+            "preflight failure recorded a collection")
 
         self.assertEqual(self.commits, [], "preflight failure committed durably")
         self.assertEqual(len(self.fake.orders), 0,
@@ -826,8 +828,9 @@ class CreationClaimCase(CutoverCase):
 
         self.assertEqual(_error_code(response), "payment_reference_invalid",
                          "a duplicate order settled the obligation")
-        self.assertNotEqual(
-            self.pr_row(data["payment_request"], "status").status, "Paid")
+        self.assert_not_collected(
+            data["payment_request"],
+            "a duplicate provider order recorded a collection")
 
     def test_pay_later_unaffected_by_the_claim(self):
         """15. Internal methods never touch provider claim state."""

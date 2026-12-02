@@ -241,11 +241,11 @@ drift out of step:
 | `Cancelled` | the obligation was cancelled |
 | `Expired` | the obligation is past its usable life |
 
-Provider settlement is the one path that *does* also move the native field,
-because a captured provider payment is a real, externally verifiable event; a
-manual collection recorded by staff is not, and stops at the YOB records. An
-operator comparing the two fields in Desk is therefore comparing a collection
-fact with an accounting fact, and the Desk panel says so.
+Provider settlement used to be the one path that *also* moved the native field.
+**Phase 36A.1 removed that exception**, so both collection paths now follow one
+policy: nothing in YOB writes `Payment Request.status`. An operator comparing
+the two fields in Desk is therefore comparing a collection fact with an
+accounting fact, and the Desk panel says so.
 
 ### Stored Collection Status projection (Phase 36A)
 
@@ -300,9 +300,8 @@ needs no reconciliation job.
 ERPNext derives its status from `outstanding_amount`, which is only written in
 `before_submit` -- so for the cart population (draft requests) it is `0.00` and
 the native status says only `Draft`. That is why the native field cannot serve
-collection tracking, and why YOB does not write it beyond the one existing
-settlement writer. Historical native values are never rewritten, including by
-the backfill.
+collection tracking. Since Phase 36A.1 YOB does not write it at all.
+Historical native values are never rewritten, including by the backfill.
 
 #### Maintenance
 
@@ -327,25 +326,126 @@ row left unset rather than finishing silently. Re-running is safe. It writes one
 field: no native status, no accounting, no resubmission, no credential, no
 notification.
 
-#### The native Razorpay status writer is RETAINED
+#### The native status writer was REMOVED (Phase 36A.1)
 
-Settlement still writes native `Payment Request.status` (`payment_service.
-_native_status_after_collection`). It was proposed for removal in Phase 36A and
-deliberately kept, because an audit found live dependencies on it:
+**Nothing in `yob_storefront` writes `Payment Request.status`.** ERPNext owns
+that field and drives it from its own lifecycle -- submission, cancellation,
+discard, and `update_payment_requests_as_per_pe_references` off Payment Entry
+allocations. Historical native values are never rewritten, by the backfill or
+anything else.
 
-* `payment_request_service.resolve_checkout_token` refuses a token whose request
-  is in `CLOSED_STATUSES = ("Paid", "Cancelled")` -- **this is the public
-  payment page's duplicate-payment protection**. Without the native write a
-  settled cart request (docstatus 0) stops reading as closed and the link
-  re-opens for a second payment;
-* the cart-attempt reuse query filters on the same constant;
-* `payment_service` replay detection reads `pr.status != "Paid"`;
-* `derived_status()` itself reads native `Cancelled` and `Failed` as INPUTS.
+Phase 36A kept the settlement writer because an audit found four live readers of
+it. The reason it had to go is that the arrangement was **circular**: settlement
+asserted `Paid` onto the field and then read that same value back as the proof
+that a payment had already been taken. It was also **asymmetric** -- manual
+collection and manual reversal never wrote it -- and it put a `Paid` Payment
+Request with no Payment Entry behind it in front of every ERPNext report that
+trusts the field.
 
-Removing the writer therefore means moving replay protection onto the derived
-status first, with its own tests. That is Phase 36A.1, deliberately not folded
-into a change about list filtering. Historical native values are never
-rewritten, by the backfill or anything else.
+Each reader was reclassified by what it was actually asking, and only the ones
+reading a YOB-written value were changed:
+
+| Reader | Was asking | Now |
+| --- | --- | --- |
+| `resolve_checkout_token` | may this credential still pay? | `_is_closed()` -> `derived_status() in UNCOLLECTIBLE_STATUSES` |
+| `_usable_candidates` (cart-attempt reuse) | is this attempt still open? | SQL `status != "Cancelled"`, then `collected_amount(row) <= TOLERANCE` in Python |
+| `_already_settled` (replay/duplicate) | has this obligation been paid? | `custom_razorpay_payment_id` identity, then `remaining_amount` / `payable_now` |
+| `get_pending_payments` | does the buyer still owe this? | `is_collectible(row)` -- the same gate `get_payment_link` applies |
+| `derived_status` native `Cancelled`/`Failed` | ERPNext's own lifecycle | **unchanged** -- legitimate inputs |
+| `backend_link_refusal` native `Cancelled` | ERPNext's own lifecycle | **unchanged** |
+| `desk/payment_request.get_payment_panel` | what does ERPNext's field say? | **unchanged** -- published as `native_status`, presentation |
+
+`CLOSED_STATUSES = ("Paid", "Cancelled")` is retired. It was a *native* tuple
+whose `Paid` member YOB supplied itself; `UNCOLLECTIBLE_STATUSES` is the same
+pair in YOB's own vocabulary, decided from recorded money.
+
+**Why removing the writer could not reopen a paid link.** A collected
+obligation is closed by `derived_status`, which counts `YOB Payment Record`
+rows **plus** `legacy_provider_collection` -- a pre-record Razorpay payment
+derived on read from `custom_razorpay_payment_id` and its
+`Razorpay Payment Log`. A historically paid request therefore reads `Paid` with
+its native label stripped entirely, which `test_native_status_independence.
+LegacyPaymentCase` asserts directly. Nothing reopens a historically closed
+request, no historical row is rewritten, and no collection record is fabricated.
+
+#### What counts as "already paid" (Phase 36A.1 policy)
+
+**Stated explicitly, because removing the native writer makes it the whole
+answer.** An obligation is beyond collection when ANY of three independent
+signals says so:
+
+1. **YOB evidence** -- active `YOB Payment Record` rows covering the amount;
+2. **Legacy provider evidence** -- `custom_razorpay_payment_id` plus its
+   `Razorpay Payment Log`, counted on read by `legacy_provider_collection`;
+3. **Accounting** -- `reference_payable_ceiling`, which is ERPNext's own
+   `get_amount()` over the reference's `outstanding_amount` / `advance_paid`.
+   This can only ever REDUCE what may be collected.
+
+**A bare native `Paid` is not a fourth signal, and is deliberately not treated
+as one.** A Payment Request whose native status says `Paid` while it holds no
+YOB record, no provider payment id, and whose reference still shows the full
+amount outstanding is read as **Unpaid and still collectible**.
+
+That is the deliberate policy, not an oversight. The reasoning:
+
+* YOB's own writer (pre-36A.1) only ever set `Paid` immediately after
+  `record_provider_collection`, which creates a `YOB Payment Record` AND stores
+  the provider payment id -- so every YOB-written `Paid` carries signal 1 or 2;
+* ERPNext only sets `Paid` from a Payment Entry allocation, which moves the
+  reference's own accounting -- so every ERPNext-written `Paid` carries signal 3;
+* therefore a `Paid` with none of the three was written by neither, and is a
+  data-integrity anomaly: a label asserting payment while the ledger still shows
+  the money owed and YOB holds no record of receiving it.
+
+For such a row the safe reading is that **the money is owed**. Refusing to
+collect on the strength of the label alone would silently write off a
+receivable, which is the more expensive error. Fabricating a collection record
+to justify closing it is never done.
+
+A census of the data-bearing dev site on 2026-12-02 found **0** such rows out of
+14 Payment Requests: every row claiming `Paid` carried a verified provider
+payment id and was correctly non-collectible. The case is covered by
+`test_native_status_independence` and remains theoretical on real data; if it
+ever appears, it is a data defect to investigate, not a status policy to change.
+
+**Replay protection is now identity plus calculation.** `_already_settled`
+answers in three steps, in this order: the same `custom_razorpay_payment_id`
+converges on the settled result; a *different* payment against an obligation
+that already holds one refuses (one successful Razorpay settlement per Payment
+Request remains the rule -- online installments are not supported); and an
+obligation with `remaining_amount <= TOLERANCE` or `payable_now <= TOLERANCE`
+refuses. That third test is new coverage, not a replacement: it catches an
+obligation filled by a **manual** collection between dispatch and settlement,
+which the native status could not describe because manual collection never
+wrote it. That case previously reached `record_provider_collection` and died
+inside its headroom validation as a generic `payment_verification_failed`.
+
+**The stored projection is not consulted anywhere in any of this.**
+`custom_collection_status` stays display and filtering only, and
+`test_native_status_independence.ProjectionIsNotAuthorityCase` forges `Unpaid`
+onto a settled obligation to prove a tampered projection authorizes nothing.
+
+**APPROVED BEHAVIOUR CHANGE: a cancelled or missing reference now closes the
+token.** `_is_closed()` asks `derived_status()`, and `reference_cancelled()` has
+always treated a reference document that is cancelled (`docstatus == 2`) or
+deleted as cancelled. The retired native tuple did not, so the public payment
+page already reported `collection_status = "Cancelled"` for such an obligation
+while the same token still resolved for payment. That disagreement is now gone,
+and the refusal happens EARLIER -- a `checkout_token_invalid` envelope at
+resolution rather than a `ValidationError` raised deeper inside the commitment.
+Nothing is left behind either way.
+
+Two tests keep both halves honest, deliberately separated:
+
+* `test_public_payment_authorization.test_rollback_still_clean_under_guest`
+  pins the new early refusal and the absence of side effects;
+* `...test_rollback_still_clean_when_the_commitment_itself_fails` preserves
+  genuine commitment-time rollback coverage, which the early refusal no longer
+  exercises. It fails inside `_commit_cart` through
+  `_assert_financial_identity` -- the same class as a disabled Customer, an
+  India Compliance rule or a stock rule -- and asserts the savepoint rollback
+  leaves the Cart open, the obligation uncommitted and the projection not
+  claiming `Awaiting Payment`.
 
 #### `Processing` can persist indefinitely
 
@@ -360,14 +460,68 @@ and Razorpay's own order expiry is never read back. This is pre-existing
 `derived_status()` behaviour, not something the projection introduced, and such
 rows exist on the dev bench today.
 
-**Before reminders are implemented, unresolved provider attempts need an
-explicit eligibility or reconciliation policy.** A scheduler that simply skips
-`Processing` would never chase a buyer who abandoned checkout -- which is
-exactly the person a reminder is for -- while one that treats `Processing` as
-collectible could chase somebody mid-payment. The options are a provider-side
-reconciliation job, an age threshold after which an unsettled attempt is
-treated as abandoned, or making the scheduler re-check the provider before
-dispatch. None of them is decided, and none belongs in the projection.
+The Phase 36A.1 investigation established four things about it.
+
+**An abandoned attempt IS distinguishable from a live one -- but only by asking
+Razorpay.** The driver already does exactly that. `_reuse_stored_order` fetches
+the order, calls `fetch_order_payments`, raises `ProviderAlreadyPaid` if any
+payment is `captured` or `authorized`, and otherwise reuses an order still in
+status `created` whose amount, currency and receipt match. `_is_attempted()`
+answers "has money moved, or been tried, against this order?" from
+`attempts`/`amount_paid`/`status`. None of this is reachable from
+`derived_status()`, which is a pure database calculation by design -- a status
+read must not make a network call.
+
+**The existing provider order can safely be reused**, and already is: the next
+payment attempt on the same obligation converges on the canonical order rather
+than creating a second one. So an abandoned attempt does not block the buyer.
+
+**It does block staff.** `record_manual_collection` refuses while
+`has_live_provider_attempt()` is true, which is correct race prevention -- the
+provider order was sized against the headroom at dispatch -- but it has no
+release valve. An abandoned attempt therefore prevents recording a cash payment
+against that obligation, not just a reminder.
+
+**Recommended Phase 36B policy** (not implemented; it changes provider-attempt
+lifecycle semantics and needs its own approval):
+
+1. Treat `Processing` as reminder-**eligible** once the attempt is older than a
+   configured grace period, measured from `custom_provider_claim_at`, which is
+   already stored. Skipping `Processing` outright would never chase the buyer who
+   abandoned checkout -- precisely the person a reminder is for.
+2. Before dispatching to such a candidate, verify that one obligation against
+   the provider using the facilities above. If a payment is `captured` or
+   `authorized`, send nothing and let settlement record it; this is what keeps a
+   reminder away from money that has arrived but is not yet recorded. The
+   `is_collectible()` / `remaining_amount()` recheck that every reminder already
+   owes covers the rest.
+3. Do not introduce a periodic reconciliation scheduler to chase `Processing` in
+   the background. Verification at send time is bounded, per-obligation, and
+   needs no new job; a sweeper would add a second writer of provider state.
+4. Clearing a stale attempt so that manual collection becomes possible again is
+   a separate, deliberate, audited operator action. It is not a side effect of a
+   reminder and not a scheduler's decision.
+
+**Four constraints bind any implementation of the above.** They are limits, not
+preferences:
+
+* **Age alone authorizes nothing.** The grace period in (1) may make an
+  obligation a reminder CANDIDATE. It must never be read as proof that the
+  attempt is unpaid, and it must never authorize another collection. Whether
+  money may be taken is still decided only by `is_collectible()` /
+  `payable_now()` under a lock, and by `_already_settled` at settlement.
+* **A captured but unrecorded payment must not be chased.** This is what step
+  (2) exists for. A buyer whose payment Razorpay has captured, but whose
+  settlement callback has not yet landed, must receive no reminder.
+* **Provider verification failures fail conservatively.** If the provider cannot
+  be reached, or answers ambiguously, the correct action is to SEND NOTHING and
+  retry later. An unreachable provider is not evidence that an attempt was
+  abandoned, exactly as `_recover_only` already refuses to create an order on
+  the strength of an empty listing.
+* **Manual collection stays blocked while an attempt is unresolved.** The
+  `has_live_provider_attempt()` refusal in `record_manual_collection` is the
+  mechanism that removes the over-collection race, and no reminder work may
+  weaken it.
 
 #### Future reminders
 
@@ -376,8 +530,8 @@ A scheduler may use the projection to SELECT candidates
 `is_collectible()` and `remaining_amount()` before dispatching anything --
 never trust the stored value alone to decide that a reminder is due. An expired
 credential does not stop a reminder: **expiry does not close the obligation**,
-the money is still owed, and `rotate_credential` mints a fresh link. See the
-`Processing` note above for the one state that needs a policy decision first.
+the money is still owed, and `rotate_credential` mints a fresh link. The `Processing` note above carries the
+recommended eligibility policy for the one state that still needs a decision.
 
 ## Catalog listing (Phase 22B-1, retired legacy path in 22B-3)
 

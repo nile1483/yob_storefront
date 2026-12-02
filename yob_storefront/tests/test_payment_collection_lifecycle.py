@@ -259,8 +259,13 @@ class OneOnlineCollectionPerRequestCase(CutoverCase):
         self.assertEqual(cs.collected_amount(pr), ceiling)
         self.assertEqual(cs.remaining_amount(pr), requested - ceiling)
         self.assertGreater(cs.remaining_amount(pr), 0)
-        # ERPNext's own field says the same thing, in its own vocabulary.
-        self.assertEqual(pr.status, "Partially Paid")
+        # Phase 36A.1: the partial collection is recorded in YOB's own terms and
+        # in the Desk projection. ERPNext's native field is NOT written -- the
+        # three assertions above are the payment-safety ones and they stand.
+        self.assertNotEqual(
+            pr.status, "Partially Paid",
+            "settlement wrote ERPNext's native status, which YOB does not own")
+        self.assertEqual(pr.get(cs.COLLECTION_STATUS_FIELD), cs.PARTIALLY_PAID)
 
         # 4. The gateway is no longer offered for this obligation.
         page = self.checkout(token)
