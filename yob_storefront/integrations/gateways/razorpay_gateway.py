@@ -510,6 +510,13 @@ class RazorpayGateway(YOBGateway):
         for field, value in values.items():
             pr.set(field, value)
 
+        # A provider order id arriving (or a payment id settling it) moves the
+        # collection status, and this write bypasses document hooks entirely.
+        from yob_storefront.services.collection_service import (
+            refresh_collection_status)
+
+        refresh_collection_status(pr)
+
         frappe.clear_document_cache("Payment Request", pr.name)
 
     def recover_payment(self, obligation: Obligation) -> ProviderIntent | None:

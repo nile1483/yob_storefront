@@ -587,6 +587,41 @@ def ensure_custom_fields():
                     ),
                 },
                 {
+                    # Phase 36A. A STORED PROJECTION of the collection status,
+                    # so staff can find unpaid obligations in the standard
+                    # Payment Request list. ERPNext's own `status` is hidden,
+                    # speaks a different vocabulary, and for the cart population
+                    # (draft requests) says only "Draft"; it stays ERPNext's and
+                    # is never written from here.
+                    #
+                    # Display and filtering ONLY. The authority is
+                    # `collection_service.derived_status()`, recalculated live,
+                    # and no business decision reads this field.
+                    #
+                    # `Expired` is absent on purpose: expiry kills the
+                    # credential, not the debt, and it is the one value that
+                    # would change with no event to refresh it. See
+                    # `collection_service.projected_status()`.
+                    "fieldname": "custom_collection_status",
+                    "label": "Collection Status",
+                    "fieldtype": "Select",
+                    "options": "\n".join((
+                        "", "Unpaid", "Awaiting Payment", "Processing",
+                        "Partially Paid", "Paid", "Failed", "Cancelled")),
+                    "insert_after": "custom_provider_amount_minor",
+                    "read_only": 1,
+                    "no_copy": 1,
+                    "allow_on_submit": 1,
+                    "in_standard_filter": 1,
+                    "in_list_view": 1,
+                    "search_index": 1,
+                    "description": (
+                        "What YOB has actually collected against this request, "
+                        "maintained automatically. Not an accounting status: "
+                        "see the YOB Payment panel for the evidence."
+                    ),
+                },
+                {
                     # The Desk panel. A Section Break anchored on the
                     # `transaction_details` Section Break lands immediately after
                     # the amount/currency/outstanding block -- money first, then

@@ -353,6 +353,97 @@ NON_PAYABLE_STATUSES = (PAID, CANCELLED, EXPIRED)
 UNCOLLECTIBLE_STATUSES = (PAID, CANCELLED)
 
 
+#: The stored, filterable projection of the collection status (Phase 36A).
+#:
+#: DISPLAY AND FILTERING ONLY. `derived_status()` above stays the authority, and
+#: nothing in this app may branch on the stored field to decide whether money
+#: may be taken, how much remains, or whether a reminder is due -- a guard test
+#: asserts that. The field exists because a calculated value cannot be filtered
+#: or sorted in a Frappe list view, and staff need to find unpaid obligations in
+#: the standard Payment Request list.
+COLLECTION_STATUS_FIELD = "custom_collection_status"
+
+#: Every value the stored field may hold. `Expired` is deliberately ABSENT --
+#: see `projected_status()`.
+PROJECTED_STATUSES = (UNPAID, AWAITING_PAYMENT, PROCESSING, PARTIALLY_PAID,
+                      PAID, FAILED, CANCELLED)
+
+
+def projected_status(payment_request) -> str:
+    """`derived_status()` reduced to what the stored field may hold.
+
+    WHY `Expired` IS NOT STORED
+    ---------------------------
+    Expiry describes the CREDENTIAL, not the obligation -- the same distinction
+    `UNCOLLECTIBLE_STATUSES` already makes, and the reason an authenticated
+    owner gets a rotated link rather than a closed debt. Two consequences
+    follow, and both are why this is a translation rather than a copy:
+
+    * it is the one value that would change WITHOUT AN EVENT, purely because a
+      clock passed a datetime, so the stored field would go stale on its own
+      and need a scheduler to chase it;
+    * it would answer the wrong question anyway. An expired link on an unpaid
+      obligation still owes the money, and a collection list that showed it as
+      anything but unpaid would hide a debt.
+
+    So `Expired` maps to `Unpaid` -- what the obligation actually is once the
+    credential is set aside. Expiry stays visible and filterable in its own
+    right through `custom_checkout_expiry`, and the public payment page keeps
+    its `Expired` state untouched.
+
+    Anything outside the stored vocabulary is reported and treated as `Unpaid`
+    rather than written, because an unknown value in a Select is invisible to
+    every filter built on it.
+    """
+
+    status = derived_status(payment_request)
+
+    if status == EXPIRED:
+        return UNPAID
+
+    if status not in PROJECTED_STATUSES:
+        frappe.log_error(
+            f"{_pr(payment_request).name} derives unstorable status {status}",
+            "YOB Collection Status Projection",
+        )
+        return UNPAID
+
+    return status
+
+
+def refresh_collection_status(payment_request) -> str:
+    """Bring the stored projection into step with the authoritative calculation.
+
+    Written with `db.set_value(..., update_modified=False)` on purpose:
+
+    * it is NOT a document save, so no controller, hook or validation runs and
+      the function cannot recurse through the very events that call it;
+    * it leaves `modified` alone, so refreshing a projection never looks like a
+      user edit, never trips an optimistic-concurrency check, and never
+      reorders a list sorted by modification;
+    * it joins the CALLER'S transaction. Collection and settlement own their
+      commit boundaries, and a projection must never commit on their behalf --
+      a refresh that outlived a rolled-back collection is exactly the stale
+      state this phase exists to remove.
+
+    Idempotent, and silent when nothing changed.
+    """
+
+    pr = _pr(payment_request)
+    status = projected_status(pr)
+
+    if pr.get(COLLECTION_STATUS_FIELD) == status:
+        return status
+
+    frappe.db.set_value("Payment Request", pr.name, COLLECTION_STATUS_FIELD,
+                        status, update_modified=False)
+
+    pr.set(COLLECTION_STATUS_FIELD, status)
+    frappe.clear_document_cache("Payment Request", pr.name)
+
+    return status
+
+
 def is_collectible(payment_request) -> bool:
     """Can this obligation still take money from its OWNER?
 
@@ -466,6 +557,10 @@ def record_manual_collection(payment_request, *, amount, paid_on=None,
     })
     record.insert()
 
+    # Same transaction as the collection it describes: if the caller
+    # rolls back, so does this.
+    refresh_collection_status(payment_request)
+
     return record
 
 
@@ -521,6 +616,10 @@ def record_provider_collection(pr, *, amount, paid_on=None, method=None,
     record.flags.ignore_permissions = True
     record.insert(ignore_permissions=True)
 
+    # Same transaction as the collection it describes: if the caller
+    # rolls back, so does this.
+    refresh_collection_status(pr)
+
     return record
 
 
@@ -548,5 +647,9 @@ def reverse_collection(record_name: str, reason: str):
     record.reversed_on = now_datetime()
     record.reversed_by = frappe.session.user
     record.save()
+
+    # Same transaction as the collection it describes: if the caller
+    # rolls back, so does this.
+    refresh_collection_status(record.payment_request)
 
     return record

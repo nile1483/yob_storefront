@@ -247,6 +247,138 @@ manual collection recorded by staff is not, and stops at the YOB records. An
 operator comparing the two fields in Desk is therefore comparing a collection
 fact with an accounting fact, and the Desk panel says so.
 
+### Stored Collection Status projection (Phase 36A)
+
+`Payment Request.custom_collection_status` is a **read-only stored projection**
+of the collection status, so staff can find and filter unpaid obligations in the
+standard Payment Request list. A calculated value cannot be filtered or sorted
+in a Frappe list view -- and Frappe excludes `is_virtual` DocFields from SQL
+entirely -- which is the whole reason the field exists.
+
+```text
+AUTHORITY    collection_service.derived_status()   recalculated on every read
+PROJECTION   Payment Request.custom_collection_status   stored, for humans
+```
+
+**Nothing branches on the projection.** Payment eligibility, remaining amount,
+duplicate-payment protection, settlement, reversal, the payment page and any
+future reminder all call the live calculation. A guard test scans the app and
+fails if the field is read outside the four files that maintain, install,
+back-fill or render it, and another test corrupts the stored value and asserts
+`is_collectible` / `remaining_amount` / `derived_status` are unmoved.
+
+Stored vocabulary: `Unpaid`, `Awaiting Payment`, `Processing`, `Partially Paid`,
+`Paid`, `Failed`, `Cancelled`.
+
+#### Why `Expired` is not stored
+
+Expiry kills the CREDENTIAL, not the debt -- the distinction
+`UNCOLLECTIBLE_STATUSES` already makes. Storing it would also be the one value
+that changes with **no event**, purely because a clock passed a datetime, so the
+field would go stale on its own and need a scheduler to chase it. And it would
+answer the wrong question: an expired link on an unpaid obligation still owes
+the money, so a list that showed it as anything but `Unpaid` would hide a debt.
+
+`projected_status()` therefore TRANSLATES rather than copies: `Expired` maps to
+`Unpaid`. Expiry stays filterable in its own right through
+`custom_checkout_expiry`, and the public payment page's `Expired` state and
+credential behaviour are untouched.
+
+Every other stored value is event-driven. `Processing` is `custom_razorpay_order_id`
+set with no `custom_razorpay_payment_id` -- two stored fields, no clock -- so it
+needs no reconciliation job.
+
+#### Native ERPNext status is a different thing, and still is
+
+| | `Payment Request.status` | `custom_collection_status` |
+| --- | --- | --- |
+| Owner | ERPNext | YOB |
+| Means | accounting/payment-entry state | what YOB has collected |
+| Driven by | `update_payment_requests_as_per_pe_references`, off Payment Entry allocations and `outstanding_amount` | YOB Payment Records |
+| On a draft | always `Draft` | the real collection state |
+
+ERPNext derives its status from `outstanding_amount`, which is only written in
+`before_submit` -- so for the cart population (draft requests) it is `0.00` and
+the native status says only `Draft`. That is why the native field cannot serve
+collection tracking, and why YOB does not write it beyond the one existing
+settlement writer. Historical native values are never rewritten, including by
+the backfill.
+
+#### Maintenance
+
+`collection_service.refresh_collection_status()` is the single writer. It uses
+`db.set_value(..., update_modified=False)`: no document save, so no controller
+runs and it cannot recurse through the events that call it; no `modified` move,
+so a refresh never looks like a user edit; and it joins the CALLER'S
+transaction, so a rolled-back collection rolls back its projection too.
+
+It is called from the three collection mutators, the provider-metadata write,
+the settlement write, cart commitment, and `doc_events` covering Payment Request
+insert/update/submit/cancel plus Sales Order and Sales Invoice cancellation --
+the paths that run no other YOB code.
+
+#### Migration
+
+`patches/v1_0/backfill_collection_status.py` installs the field itself before
+back-filling (`ensure_custom_fields()` runs on `after_migrate`, i.e. AFTER
+patches, so a fresh site would otherwise reach the patch without the column),
+commits in batches of 500, logs any row it could not project, and reports any
+row left unset rather than finishing silently. Re-running is safe. It writes one
+field: no native status, no accounting, no resubmission, no credential, no
+notification.
+
+#### The native Razorpay status writer is RETAINED
+
+Settlement still writes native `Payment Request.status` (`payment_service.
+_native_status_after_collection`). It was proposed for removal in Phase 36A and
+deliberately kept, because an audit found live dependencies on it:
+
+* `payment_request_service.resolve_checkout_token` refuses a token whose request
+  is in `CLOSED_STATUSES = ("Paid", "Cancelled")` -- **this is the public
+  payment page's duplicate-payment protection**. Without the native write a
+  settled cart request (docstatus 0) stops reading as closed and the link
+  re-opens for a second payment;
+* the cart-attempt reuse query filters on the same constant;
+* `payment_service` replay detection reads `pr.status != "Paid"`;
+* `derived_status()` itself reads native `Cancelled` and `Failed` as INPUTS.
+
+Removing the writer therefore means moving replay protection onto the derived
+status first, with its own tests. That is Phase 36A.1, deliberately not folded
+into a change about list filtering. Historical native values are never
+rewritten, by the backfill or anything else.
+
+#### `Processing` can persist indefinitely
+
+`Processing` means "a provider order exists and no provider payment has settled
+it" -- `custom_razorpay_order_id` set, `custom_razorpay_payment_id` not. Both
+are stored fields written by events, which is what makes the projection
+event-driven and free of a reconciliation job.
+
+The consequence is that **a buyer who abandons the Razorpay screen leaves the
+request in `Processing` forever.** Nothing in YOB expires a provider attempt,
+and Razorpay's own order expiry is never read back. This is pre-existing
+`derived_status()` behaviour, not something the projection introduced, and such
+rows exist on the dev bench today.
+
+**Before reminders are implemented, unresolved provider attempts need an
+explicit eligibility or reconciliation policy.** A scheduler that simply skips
+`Processing` would never chase a buyer who abandoned checkout -- which is
+exactly the person a reminder is for -- while one that treats `Processing` as
+collectible could chase somebody mid-payment. The options are a provider-side
+reconciliation job, an age threshold after which an unsettled attempt is
+treated as abandoned, or making the scheduler re-check the provider before
+dispatch. None of them is decided, and none belongs in the projection.
+
+#### Future reminders
+
+A scheduler may use the projection to SELECT candidates
+(`Unpaid`, `Awaiting Payment`, `Partially Paid`) but must recheck
+`is_collectible()` and `remaining_amount()` before dispatching anything --
+never trust the stored value alone to decide that a reminder is due. An expired
+credential does not stop a reminder: **expiry does not close the obligation**,
+the money is still owed, and `rotate_credential` mints a fresh link. See the
+`Processing` note above for the one state that needs a policy decision first.
+
 ## Catalog listing (Phase 22B-1, retired legacy path in 22B-3)
 
 Responsibilities are now split cleanly, and there is only one product path.

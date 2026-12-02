@@ -101,6 +101,13 @@ def _set_payment_request_fields(pr, values: dict):
 
     frappe.clear_document_cache("Payment Request", pr.name)
 
+    # Settlement writes land here without a document save, so the projection is
+    # refreshed explicitly and inside the caller's transaction.
+    from yob_storefront.services.collection_service import (
+        refresh_collection_status)
+
+    refresh_collection_status(pr)
+
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @yob_api
 def verify_payment(

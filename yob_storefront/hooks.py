@@ -116,7 +116,11 @@ doctype_tree_js = {
 
 # include js in doctype views
 # doctype_js = {"doctype" : "public/js/doctype.js"}
-# doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
+doctype_list_js = {
+    # Phase 36A. EXTENDS ERPNext's own Payment Request list settings; see the
+    # file's header for why it must not replace them.
+    "Payment Request": "public/js/payment_request_list.js",
+}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
 
@@ -208,6 +212,17 @@ after_migrate = "yob_storefront.install.after_migrate"
 # ---------------
 # Hook on document methods and events
 
+#: Phase 36A projection handlers, named once so the five Payment Request events
+#: cannot drift apart.
+HOOK_COLLECTION_STATUS = (
+    "yob_storefront.payments.collection_status_hooks.on_payment_request_change")
+HOOK_REFERENCE_CANCELLED = (
+    "yob_storefront.payments.collection_status_hooks.on_reference_cancelled")
+HOOK_PROJECT_BEFORE_WRITE = (
+    "yob_storefront.payments.collection_status_hooks.set_projection_before_write")
+HOOK_DISCARDED = (
+    "yob_storefront.payments.collection_status_hooks.on_payment_request_discarded")
+
 doc_events = {
     # Keeps the YOB-managed `YOB Storefront Buyer` role in step with STOREFRONT
     # grants. Registered here (not in yob_auth) because yob_auth must never know
@@ -228,6 +243,33 @@ doc_events = {
         "after_insert": "yob_storefront.api.file_hooks.make_public_file",
         "on_update": "yob_storefront.api.file_hooks.make_public_file"
     }, 
+
+    # Phase 36A. Keeps the stored Collection Status projection in step with
+    # Payment Requests created, submitted or cancelled through ordinary Desk
+    # use, which runs no other YOB code. The handler only refreshes the
+    # projection -- it posts nothing and sends nothing.
+    "Payment Request": {
+        # BEFORE the row is written, so a hand-supplied value never persists:
+        # `read_only` does not stop `doc.save()` or `frappe.client.set_value`
+        # from setting the field, and on the update-after-submit path the
+        # document's own write lands after the post-save hooks.
+        "validate": HOOK_PROJECT_BEFORE_WRITE,
+        "before_update_after_submit": HOOK_PROJECT_BEFORE_WRITE,
+        # AFTER the write, for the lifecycle events that change the answer
+        # without the field having been touched.
+        "after_insert": HOOK_COLLECTION_STATUS,
+        "on_update": HOOK_COLLECTION_STATUS,
+        "on_submit": HOOK_COLLECTION_STATUS,
+        "on_update_after_submit": HOOK_COLLECTION_STATUS,
+        "on_cancel": HOOK_COLLECTION_STATUS,
+        # ERPNext discards with `db_set`, which fires nothing else.
+        "on_discard": HOOK_DISCARDED,
+    },
+
+    # Cancelling the referenced document makes every request against it
+    # uncollectible. `derived_status()` already knows; the projection would not.
+    "Sales Order": {"on_cancel": HOOK_REFERENCE_CANCELLED},
+    "Sales Invoice": {"on_cancel": HOOK_REFERENCE_CANCELLED},
              
     "YOB Store Settings": {
         "on_update": "yob_storefront.utils.cache.clear_store_config_cache"

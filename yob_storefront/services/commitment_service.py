@@ -307,6 +307,14 @@ def _commit_cart(pr, cart):
         })
         frappe.clear_document_cache("Payment Request", pr.name)
 
+        # Commitment is what turns an unpaid cart attempt into an Awaiting
+        # Payment obligation (Pay Later). Inside the savepoint on purpose: a
+        # rolled-back commitment must not leave the projection claiming one.
+        from yob_storefront.services.collection_service import (
+            refresh_collection_status)
+
+        refresh_collection_status(pr)
+
     except Exception:
         frappe.db.rollback(save_point=savepoint)
         _invalidate(pr, cart)
