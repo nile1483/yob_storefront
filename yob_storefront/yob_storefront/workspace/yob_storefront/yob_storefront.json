@@ -213,7 +213,7 @@
    "hidden": 0,
    "is_query_report": 0,
    "label": "Payments",
-   "link_count": 5,
+   "link_count": 7,
    "onboard": 0,
    "type": "Card Break"
   },
@@ -280,6 +280,26 @@
   {
    "hidden": 0,
    "is_query_report": 0,
+   "label": "Reminder Policies",
+   "link_count": 0,
+   "link_to": "YOB Payment Reminder Policy",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Reminder History",
+   "link_count": 0,
+   "link_to": "YOB Payment Reminder Log",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
    "label": "Target Management",
    "link_count": 0,
    "onboard": 0,
@@ -336,7 +356,7 @@
    "type": "Link"
   }
  ],
- "modified": "2026-11-27 16:30:00.000000",
+ "modified": "2026-12-03 09:00:00.000000",
  "modified_by": "Administrator",
  "module": "yob_storefront",
  "name": "YOB Storefront",

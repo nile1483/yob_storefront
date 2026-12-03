@@ -73,7 +73,15 @@ doctype_js = {
     # from `desk.payment_request`; it stores no display values, and the public
     # link is built from the token plus the canonical base URL rather than
     # persisted. ERPNext's Payment Request remains the obligation.
-    "Payment Request": "public/js/payment_request_panel.js",
+    #
+    # A LIST since Phase 36B, which added the reminder panel. Two independent
+    # YOB concerns on one DocType, loaded together by Frappe without either
+    # owning the other -- and extended here rather than by adding a second
+    # "Payment Request" key, which a dict literal would silently discard.
+    "Payment Request": [
+        "public/js/payment_request_panel.js",
+        "public/js/payment_request_reminders.js",
+    ],
     # One click from a transaction to ITS Payment Requests. ERPNext already
     # links them in its own dashboards, so this adds the filtered list rather
     # than overriding that panel -- and never a public link, because one
@@ -220,6 +228,15 @@ HOOK_REFERENCE_CANCELLED = (
     "yob_storefront.payments.collection_status_hooks.on_reference_cancelled")
 HOOK_PROJECT_BEFORE_WRITE = (
     "yob_storefront.payments.collection_status_hooks.set_projection_before_write")
+# Phase 36B. Keeps the stored reminder status and next-reminder date in step.
+# A derived convenience pair: the sweep re-derives eligibility before sending,
+# so a stale value can cause a reconsideration but never a message.
+HOOK_REMINDER_SCHEDULE = (
+    "yob_storefront.payments.reminder_hooks.refresh_reminder_schedule"
+)
+HOOK_REMINDER_REFERENCE = (
+    "yob_storefront.payments.reminder_hooks.refresh_for_reference"
+)
 HOOK_DISCARDED = (
     "yob_storefront.payments.collection_status_hooks.on_payment_request_discarded")
 
@@ -257,19 +274,23 @@ doc_events = {
         "before_update_after_submit": HOOK_PROJECT_BEFORE_WRITE,
         # AFTER the write, for the lifecycle events that change the answer
         # without the field having been touched.
-        "after_insert": HOOK_COLLECTION_STATUS,
-        "on_update": HOOK_COLLECTION_STATUS,
-        "on_submit": HOOK_COLLECTION_STATUS,
-        "on_update_after_submit": HOOK_COLLECTION_STATUS,
-        "on_cancel": HOOK_COLLECTION_STATUS,
+        "after_insert": [HOOK_COLLECTION_STATUS, HOOK_REMINDER_SCHEDULE],
+        "on_update": [HOOK_COLLECTION_STATUS, HOOK_REMINDER_SCHEDULE],
+        "on_submit": [HOOK_COLLECTION_STATUS, HOOK_REMINDER_SCHEDULE],
+        "on_update_after_submit": [HOOK_COLLECTION_STATUS, HOOK_REMINDER_SCHEDULE],
+        "on_cancel": [HOOK_COLLECTION_STATUS, HOOK_REMINDER_SCHEDULE],
         # ERPNext discards with `db_set`, which fires nothing else.
         "on_discard": HOOK_DISCARDED,
     },
 
     # Cancelling the referenced document makes every request against it
     # uncollectible. `derived_status()` already knows; the projection would not.
-    "Sales Order": {"on_cancel": HOOK_REFERENCE_CANCELLED},
-    "Sales Invoice": {"on_cancel": HOOK_REFERENCE_CANCELLED},
+    "Sales Order": {
+        "on_cancel": [HOOK_REFERENCE_CANCELLED, HOOK_REMINDER_REFERENCE],
+    },
+    "Sales Invoice": {
+        "on_cancel": [HOOK_REFERENCE_CANCELLED, HOOK_REMINDER_REFERENCE],
+    },
              
     "YOB Store Settings": {
         "on_update": "yob_storefront.utils.cache.clear_store_config_cache"
@@ -385,9 +406,24 @@ doc_events = {
 #
 # Deliberately NOT triggered by a storefront page view. A buyer opening a page
 # must not run an aggregation over every Sales Order in a period.
+# Payment reminders (Phase 36B).
+#
+# HOURLY, not daily, so the dispatch hour is CONFIGURABLE in YOB Store Settings
+# rather than fixed by whenever Frappe runs its daily jobs. The sweep returns
+# immediately at every other hour, and immediately again when the site-wide
+# switch is off -- which it is by default -- so the normal cost is one cheap
+# check. One job for the whole site; never one per Payment Request.
+#
+# `sync_queued_reminders` reads delivery outcomes back out of Frappe's own Email
+# Queue, so a reminder log says `Sent` only when the queue reports having sent
+# it, and `Failed` with the queue's own error otherwise.
 scheduler_events = {
     "daily": [
         "yob_storefront.services.target_service.recalculate_due_targets",
+    ],
+    "hourly": [
+        "yob_storefront.services.reminder_service.dispatch_due_reminders",
+        "yob_storefront.services.reminder_service.sync_queued_reminders",
     ],
 }
 

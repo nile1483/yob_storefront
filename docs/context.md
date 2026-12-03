@@ -533,6 +533,203 @@ credential does not stop a reminder: **expiry does not close the obligation**,
 the money is still owed, and `rotate_credential` mints a fresh link. The `Processing` note above carries the
 recommended eligibility policy for the one state that still needs a decision.
 
+## Automatic payment reminders (Phase 36B)
+
+Staff configure reminders on an individual **Payment Request**, which stays the
+central document. There is no subscription system: a renewal is a Payment
+Request with a `Due / Renewal / Expiry Date` and a policy.
+
+### The two switches, both off by default
+
+Nothing is emailed until BOTH are deliberately turned on:
+
+1. `YOB Store Settings > Enable Automatic Payment Reminders` -- site-wide;
+2. `Payment Request > Enable Automatic Reminders` -- per obligation, with no
+   field default, so every existing and future request starts off.
+
+Installing or migrating the feature therefore cannot start emailing a
+merchant's receivables ledger. Manual sending is refused too while the
+site switch is off: a manual send is still a real email.
+
+### One signed day axis
+
+A **YOB Payment Reminder Policy** holds schedule rows measured in days from the
+due date, where **negative is before, 0 is the due date, positive is after**.
+One scale rather than separate before/after tables, because the question at
+send time is single -- "how far is today from the due date, and what interval
+applies there?" The illustrative subscription cadence:
+
+| From | To | Every |
+| --- | --- | --- |
+| -30 | -16 | 7 days |
+| -15 | -8 | 3 days |
+| -7 | -4 | 2 days |
+| -3 | 0 | 1 day |
+| 1 | 10 | 2 days |
+
+Nothing beyond day 10, **which is how a policy stops** -- by running out of
+schedule rather than by a flag. Overlapping periods are refused at save:
+a policy whose rows disagree about a day has no correct answer, and preferring
+the first row would make the cadence depend on typing order.
+
+### Scheduling is forward-only, so nothing ever floods
+
+`next_due_date()` searches FORWARD from the later of (last reminder, today),
+never by replaying the schedule from the due date. Enabling reminders on a
+months-old obligation, editing a policy, or resuming after a long pause
+therefore produces **at most one** reminder -- the next one -- not every
+reminder that would have been sent had the policy always existed.
+
+### Reminder lifecycle is not collection status
+
+`Inactive`, `Active`, `Paused`, `Stopped`, `Completed`, stored in
+`custom_reminder_status` for filtering and calculated by
+`reminder_service.reminder_state()`. `Completed` means fully collected.
+**Stopping reminders stops MESSAGES only** -- the obligation stays collectible
+and its payment link keeps working, which a test asserts directly.
+
+### Template fallback
+
+Resolved in this order, and a BLANK override falls through so clearing a
+one-off message restores the policy wording:
+
+1. the Payment Request's own `Custom HTML Message`, then its `Email Template`;
+2. the Customer's `YOB Reminder Email Template`;
+3. the policy stage's template, then the policy's default;
+4. `YOB Store Settings > Default Reminder Email Template`;
+5. a built-in fallback, so the feature works before anybody designs a template.
+   Its `template_source` says so in the log.
+
+Templates are ordinary Frappe **Email Templates** with `Use HTML` on, so they
+support branding, tables, images, inline CSS and styled Pay Now buttons, and
+`raw_html=True` means the designed layout is NOT wrapped in Frappe's own.
+
+### Rendering is sandboxed, which `frappe.render_template` is not
+
+Verified on this bench: a template rendered through `frappe.render_template`
+can evaluate `{{ frappe.db.get_value(...) }}` and `{{ frappe.session.user }}`,
+because Frappe injects `frappe`, `frappe.db` and `frappe.get_doc` as Jinja
+globals. That is fine for print formats, but a reminder body is
+operator-editable content whose output is **mailed to a customer**, and
+arbitrary database reads are the one thing it must not have.
+
+So rendering uses a Jinja `SandboxedEnvironment` seeded ONLY with the
+documented variable allowlist (`reminder_service.TEMPLATE_VARIABLES`). There is
+no `frappe` to reach and no `doc` to walk, so `custom_checkout_token` -- a live
+bearer credential -- cannot be interpolated into a customer's email. Unknown
+variables render empty; CALLING something outside the allowlist raises, and
+that failure is recorded as a `Failed` history row rather than escaping.
+
+Amounts arrive twice: `remaining_amount` formatted for a customer to read and
+`remaining_amount_value` as a bare number for template arithmetic.
+
+### Payment safety
+
+`assert_sendable()` goes to `collection_service` for every money question --
+never the stored collection projection, which a test proves by forging it. A
+reminder is refused when the obligation is fully collected, cancelled, has
+nothing remaining, has nothing **currently collectible** (the accounting
+ceiling, so a reference settled elsewhere stops reminders), or is paused,
+stopped or past its stop date. A partial payment communicates only the
+remainder. An expired link is ROTATED through the existing credential
+lifecycle, because expiry kills the credential and not the debt.
+
+### The `Processing` limitation is resolved by asking the provider
+
+An abandoned Razorpay attempt can sit in `Processing` indefinitely. **Age is
+never treated as evidence.** When the derived status is `Processing`, the
+read-only client functions the gateway driver already uses are consulted:
+
+* a `captured` or `authorized` payment the provider holds -> **no reminder**.
+  The customer has paid; settlement will record it;
+* nothing captured -> the attempt really was abandoned and the money is owed,
+  so the reminder goes out;
+* inconclusive -- unconfigured credentials, a timeout, an unexpected shape ->
+  **skip and record why**. Failing closed is the only safe direction, and the
+  skip is not permanent: the next sweep asks again.
+
+No provider order is created or mutated, and no provider-attempt lifecycle
+semantics changed.
+
+### Dispatch
+
+One hourly job for the whole site (`reminder_service.dispatch_due_reminders`),
+never one per obligation. It returns immediately unless the site switch is on
+and the hour matches `Dispatch Hour` (site timezone, default 9). The stored
+`custom_reminder_next_on` is only a **candidate filter**: every candidate is
+re-derived before sending, so a stale value can cause a reconsideration but
+never a message.
+
+Duplicates are prevented by (obligation, scheduled date) under a row lock, so a
+repeated run, a retry after a dead worker and two racing workers all converge
+on one message. A manual send has a 60-second cooldown.
+
+**A manual send counts.** It sets `Last Reminder`, increments the count, and
+`next_due_date` then recomputes forward -- so sending by hand DEFERS the next
+automatic reminder by one interval rather than being followed by one the next
+morning.
+
+### History
+
+Every attempt writes a **YOB Payment Reminder Log**, including skips. The
+rendered HTML, subject and amounts are SNAPSHOTS: editing a template later
+never rewrites what was sent, and the controller refuses a post-insert change
+to them. Only the delivery outcome may move.
+
+`Queued` means Frappe's Email Queue accepted it and is **never a claim of
+delivery or reading**. `sync_queued_reminders` promotes a row to `Sent` only
+when the queue entry itself reports having sent, and to `Failed` with the
+queue's own error otherwise. No role has `delete`, so history is append-only,
+and no storefront or Guest role can read it -- a snapshot contains a live
+payment link.
+
+### A QUEUED reminder is not revocable — known limitation
+
+**Eligibility is decided when the message is QUEUED, not when it is sent.** So
+yes: if a customer pays, or staff stop reminders, in the interval between
+`frappe.sendmail(delayed=True)` handing the message to Frappe's Email Queue and
+the queue actually flushing it, **the message still goes out**. Nothing in this
+feature tracks or withdraws a queued message, and Frappe's `Email Queue` has no
+"Cancelled" state — its statuses are `Not Sent`, `Sending`, `Sent`,
+`Partially Sent` and `Error`.
+
+**How wide the window is.** `frappe.email.queue.flush` runs on Frappe's `all`
+scheduler event, so in practice every few minutes, and `get_queue()` ignores
+rows newer than 10 seconds (its own undo window). The exposure is therefore
+roughly ten seconds to a few minutes on a site with a running scheduler, and
+unbounded on a site whose workers are stopped — the message simply waits.
+
+**What the customer sees.** One reminder quoting the remaining amount **as it
+was at queue time**. The reminder history is still accurate: the log holds that
+snapshot, and `sync_queued_reminders` promotes the row to `Sent` when the queue
+reports sending it, so the record shows exactly what was sent and when.
+
+**Why it is not fixed here.** Revoking in-flight mail means either re-checking
+eligibility inside Frappe's send path or a reconciliation pass over the queue —
+a second subsystem owning the boundary between YOB and Frappe's mailer. That is
+disproportionate to a few minutes of exposure on one message, and it is not
+what this phase was asked to build.
+
+**What an operator can do today, with no new code.** Both use existing Frappe
+facilities:
+
+* delete the pending `Email Queue` row (System Manager) before it flushes — the
+  log keeps its snapshot, so the history stays truthful about the attempt;
+* set the `suspend_email_queue` default to stop all outgoing mail site-wide,
+  which is the blunt instrument for a wider problem.
+
+Preventing the situation is cheaper than catching it: the daily sweep runs at
+one configured hour, so the realistic trigger is a **manual** send made moments
+before a payment lands. The Desk panel shows the live collection status and
+`Payable Now` next to the Send button precisely so an operator is not sending
+blind.
+
+### Channel
+
+Email only. `channel` exists on the log and the Payment Request so scheduling,
+eligibility and history are already channel-independent when WhatsApp is added.
+No WhatsApp API or Meta integration exists.
+
 ## Catalog listing (Phase 22B-1, retired legacy path in 22B-3)
 
 Responsibilities are now split cleanly, and there is only one product path.

@@ -1,0 +1,1128 @@
+# Copyright (c) 2026, YOB and Shayona
+"""Automatic payment reminders (Phase 36B).
+
+WHAT THIS MODULE IS
+-------------------
+The single place that decides whether a Payment Request should be reminded
+about, what the message says, and when the next reminder is due. Every surface
+-- the Desk buttons, the preview, the scheduler -- comes through here, so none
+of them can drift to weaker rules.
+
+WHAT IT IS NOT
+--------------
+It is not a subscription manager and it owns no money. It reads the
+authoritative collection calculation (`collection_service`) and never writes to
+it, never posts accounting, and never changes payment authorization. A reminder
+is a message; the obligation it describes is unchanged by having been mentioned.
+
+THE TWO AXES, KEPT SEPARATE
+---------------------------
+* COLLECTION state answers "how much is owed?" and belongs to
+  `collection_service.derived_status()`.
+* REMINDER state answers "are we still chasing this?" and is `Inactive`,
+  `Active`, `Paused`, `Stopped` or `Completed`.
+
+They are deliberately not the same field. Stopping reminders must leave the
+obligation collectible and its payment link alive, and a fully collected
+obligation must stop reminding without anybody having cancelled anything.
+
+SCHEDULING SEMANTICS -- NO FLOOD, EVER
+--------------------------------------
+`next_due_date()` is computed FORWARD from the later of (last reminder, today),
+never by replaying the schedule from the due date. So editing a policy, resuming
+a paused reminder, or enabling reminders on a months-old obligation produces AT
+MOST ONE reminder -- the next one -- instead of every reminder that would have
+been sent had the policy existed all along. That property is the reason the
+function takes a `base` date at all.
+"""
+
+import frappe
+from frappe import _
+from jinja2 import ChainableUndefined
+from jinja2.sandbox import SandboxedEnvironment
+from frappe.utils import (
+    add_days,
+    flt,
+    fmt_money,
+    get_datetime,
+    getdate,
+    now_datetime,
+    today,
+)
+
+from yob_storefront.services import collection_service as cs
+
+POLICY = "YOB Payment Reminder Policy"
+LOG = "YOB Payment Reminder Log"
+
+#: Reminder lifecycle. Deliberately distinct from collection status.
+INACTIVE = "Inactive"
+ACTIVE = "Active"
+PAUSED = "Paused"
+STOPPED = "Stopped"
+COMPLETED = "Completed"
+
+#: Payment Request fields this feature owns.
+F_ENABLED = "custom_reminders_enabled"
+F_POLICY = "custom_reminder_policy"
+F_DUE = "custom_reminder_due_date"
+F_STOP_AFTER = "custom_reminder_stop_after"
+F_PAUSE_UNTIL = "custom_reminder_pause_until"
+F_STATUS = "custom_reminder_status"
+F_CHANNEL = "custom_reminder_channel"
+F_RECIPIENT = "custom_reminder_recipient"
+F_TEMPLATE = "custom_reminder_email_template"
+F_SUBJECT = "custom_reminder_subject"
+F_MESSAGE = "custom_reminder_message"
+F_LAST_SENT = "custom_reminder_last_sent"
+F_NEXT_ON = "custom_reminder_next_on"
+F_COUNT = "custom_reminder_count"
+
+#: Customer-level template override.
+CUSTOMER_TEMPLATE = "custom_yob_reminder_email_template"
+
+#: Minimum gap between two MANUAL sends, so a double-click cannot send twice.
+MANUAL_COOLDOWN_SECONDS = 60
+
+
+def _pr(payment_request):
+    if isinstance(payment_request, str):
+        return frappe.get_doc("Payment Request", payment_request)
+
+    return payment_request
+
+
+def settings():
+    return frappe.get_cached_doc("YOB Store Settings")
+
+
+# =========================================================
+# MASTER SWITCH
+# =========================================================
+
+#: Hour used when nothing has been configured. Not the field's `default`: an
+#: unsaved Single has no `tabSingles` row at all, and `get_single_value` answers
+#: `0` for an unset Int -- which is indistinguishable from a deliberate
+#: midnight. Reading the cached document instead gives `None` when unset, so the
+#: two cases stay apart.
+DEFAULT_DISPATCH_HOUR = 9
+
+
+def dispatch_enabled() -> bool:
+    """Is automatic dispatch turned on for this SITE at all?
+
+    Off by default, and installing or migrating never turns it on. Two
+    independent switches have to be deliberately set before a single real
+    customer email can leave: this one, site-wide, and
+    `custom_reminders_enabled` on the individual obligation.
+
+    The reason is blunt: a migration that started emailing a merchant's whole
+    receivables ledger would be unrecoverable. Nothing about shipping code
+    should be able to cause it.
+    """
+
+    return bool(settings().get("reminders_enabled"))
+
+
+def dispatch_hour() -> int:
+    """Site-local hour at which the daily sweep is allowed to send.
+
+    An explicit 0 means midnight and is honoured; an UNSET field falls back to
+    `DEFAULT_DISPATCH_HOUR`. Telling those apart is why this reads the document
+    rather than `get_single_value` -- see the note on that constant.
+    """
+
+    hour = settings().get("reminder_dispatch_hour")
+
+    if hour in (None, ""):
+        return DEFAULT_DISPATCH_HOUR
+
+    try:
+        hour = int(hour)
+    except (TypeError, ValueError):
+        return DEFAULT_DISPATCH_HOUR
+
+    return min(23, max(0, hour))
+
+
+# =========================================================
+# REMINDER STATE
+# =========================================================
+
+def reminder_state(pr) -> str:
+    """The reminder lifecycle value, CALCULATED from configuration and money.
+
+    Stored on the obligation as `custom_reminder_status` for filtering, by the
+    same projection discipline Phase 36A established for collection status: the
+    stored copy is for humans and list views, this function is the authority,
+    and nothing decides whether to send by reading the stored value.
+    """
+
+    pr = _pr(pr)
+
+    if not pr.get(F_ENABLED):
+        return INACTIVE
+
+    # Fully collected, or otherwise uncollectible, finishes the job. Checked
+    # against the authoritative calculation, not the stored projection.
+    if cs.derived_status(pr) in cs.UNCOLLECTIBLE_STATUSES:
+        return COMPLETED
+
+    stop_after = pr.get(F_STOP_AFTER)
+
+    if stop_after and getdate(stop_after) < getdate(today()):
+        return STOPPED
+
+    policy = _policy(pr)
+
+    if policy and not policy.enabled:
+        return STOPPED
+
+    if policy and int(policy.max_reminders or 0):
+        if int(pr.get(F_COUNT) or 0) >= int(policy.max_reminders):
+            return STOPPED
+
+    pause_until = pr.get(F_PAUSE_UNTIL)
+
+    if pause_until and getdate(pause_until) >= getdate(today()):
+        return PAUSED
+
+    return ACTIVE
+
+
+def _policy(pr):
+    name = pr.get(F_POLICY)
+
+    if not name or not frappe.db.exists(POLICY, name):
+        return None
+
+    return frappe.get_cached_doc(POLICY, name)
+
+
+def refresh_reminder_status(pr) -> str:
+    """Bring the stored reminder status into step with the calculation.
+
+    Written with `db.set_value(update_modified=False)` for the same reasons the
+    collection projection is: no controller runs, no `modified` moves, and it
+    joins the caller's transaction instead of committing on its behalf.
+    """
+
+    pr = _pr(pr)
+    state = reminder_state(pr)
+
+    if pr.get(F_STATUS) == state:
+        return state
+
+    frappe.db.set_value("Payment Request", pr.name, F_STATUS, state,
+                        update_modified=False)
+    pr.set(F_STATUS, state)
+    frappe.clear_document_cache("Payment Request", pr.name)
+
+    return state
+
+
+# =========================================================
+# SCHEDULING
+# =========================================================
+
+def day_offset(pr, on_date=None) -> int | None:
+    """Days from the obligation's due date to `on_date`. Negative is before."""
+
+    due = pr.get(F_DUE)
+
+    if not due:
+        return None
+
+    return (getdate(on_date or today()) - getdate(due)).days
+
+
+def stage_for(pr, on_date=None):
+    """The policy schedule row covering `on_date`, or None."""
+
+    policy = _policy(pr)
+    offset = day_offset(pr, on_date)
+
+    if not policy or offset is None:
+        return None
+
+    return policy.stage_for(offset)
+
+
+def next_due_date(pr, base=None):
+    """The next date a reminder should go out, or None if none ever should.
+
+    FORWARD-ONLY, which is the whole design. `base` is the later of the last
+    reminder and today, so the search starts from now rather than from the due
+    date. A policy enabled late, edited, or resumed after a pause therefore
+    yields the NEXT reminder and never a backlog.
+
+    The walk is bounded by the schedule's own last day, so a policy that has run
+    out of periods answers None -- which is how reminders stop.
+    """
+
+    pr = _pr(pr)
+    policy = _policy(pr)
+    due = pr.get(F_DUE)
+
+    if not policy or not due:
+        return None
+
+    first_offset, last_offset = policy.bounds()
+
+    if first_offset is None:
+        return None
+
+    stop_offset = last_offset
+
+    if int(policy.stop_after_days or 0):
+        stop_offset = min(stop_offset, int(policy.stop_after_days))
+
+    due = getdate(due)
+    last_sent = pr.get(F_LAST_SENT)
+
+    # Where to start looking. Never earlier than today: the past is not resent.
+    start = getdate(base or today())
+
+    if last_sent:
+        stage = stage_for(pr, getdate(last_sent))
+        interval = int(stage.interval_days) if stage else 1
+        earliest = add_days(getdate(last_sent), interval)
+        start = max(start, getdate(earliest))
+
+    # Never earlier than the schedule's own first day.
+    start = max(start, add_days(due, first_offset))
+
+    cursor = getdate(start)
+    limit = add_days(due, stop_offset)
+
+    while cursor <= getdate(limit):
+        offset = (cursor - due).days
+
+        if policy.stage_for(offset):
+            stop_date = pr.get(F_STOP_AFTER)
+
+            if stop_date and cursor > getdate(stop_date):
+                return None
+
+            pause_until = pr.get(F_PAUSE_UNTIL)
+
+            if pause_until and cursor <= getdate(pause_until):
+                cursor = add_days(getdate(pause_until), 1)
+                continue
+
+            return cursor
+
+        cursor = add_days(cursor, 1)
+
+    return None
+
+
+def refresh_schedule(pr) -> None:
+    """Recompute and store the next reminder date and the reminder status.
+
+    Stored for list views and for the scheduler's own cheap SQL filter. The
+    scheduler still re-derives everything before sending, so a stale value can
+    only ever cause a candidate to be reconsidered, never a message to go out.
+    """
+
+    pr = _pr(pr)
+    refresh_reminder_status(pr)
+
+    nxt = next_due_date(pr) if pr.get(F_ENABLED) else None
+    current = pr.get(F_NEXT_ON)
+
+    if (getdate(current) if current else None) == (getdate(nxt) if nxt else None):
+        return
+
+    frappe.db.set_value("Payment Request", pr.name, F_NEXT_ON, nxt,
+                        update_modified=False)
+    pr.set(F_NEXT_ON, nxt)
+    frappe.clear_document_cache("Payment Request", pr.name)
+
+
+# =========================================================
+# ELIGIBILITY
+# =========================================================
+
+class Skip(Exception):
+    """Not an error: a reason this obligation must not be reminded about now."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def assert_sendable(pr, *, manual=False) -> dict:
+    """Raise `Skip` unless a reminder may be sent for this obligation right now.
+
+    Returns the collection summary, because deciding this requires computing it
+    and the caller needs the same numbers for the message.
+
+    AUTHORITATIVE THROUGHOUT. Every money question here goes to
+    `collection_service`; neither the stored Desk projection of the collection
+    status nor the stored reminder status is ever consulted. A reminder that
+    went out because a cached value was stale would be a message to a real
+    customer about money they had already paid.
+
+    (The collection projection's field is not named here on purpose: a Phase
+    36A guard scans the source for it, so that only its own maintenance code
+    mentions it.)
+    """
+
+    pr = _pr(pr)
+
+    if not pr.get(F_ENABLED):
+        raise Skip(_("Automatic reminders are not enabled for this request."))
+
+    if pr.docstatus == 2:
+        raise Skip(_("The Payment Request is cancelled."))
+
+    status = cs.derived_status(pr)
+
+    if status == cs.PAID:
+        raise Skip(_("The obligation is fully collected."))
+
+    if status == cs.CANCELLED:
+        raise Skip(_("The Payment Request or its reference document is cancelled."))
+
+    summary = cs.collection_summary(pr)
+
+    if flt(summary["remaining_amount"]) <= cs.TOLERANCE:
+        raise Skip(_("Nothing remains to be collected."))
+
+    # The ACCOUNTING ceiling, not just YOB's remainder: if the reference has
+    # been settled elsewhere there is nothing to ask for, whatever YOB holds.
+    if cs.payable_now(pr) <= cs.TOLERANCE:
+        raise Skip(_("Nothing is currently collectible against this request."))
+
+    state = reminder_state(pr)
+
+    if state == PAUSED:
+        raise Skip(_("Reminders are paused until {0}.").format(pr.get(F_PAUSE_UNTIL)))
+
+    if state == STOPPED:
+        raise Skip(_("Reminders are stopped for this request."))
+
+    if state == COMPLETED:
+        raise Skip(_("The obligation is complete."))
+
+    if not pr.get(F_DUE):
+        raise Skip(_("No Due / Renewal / Expiry Date is set, so no schedule applies."))
+
+    if not _policy(pr):
+        raise Skip(_("No usable reminder policy is selected."))
+
+    # A live provider attempt needs the provider's opinion before we chase.
+    if status == cs.PROCESSING:
+        _assert_attempt_abandoned(pr)
+
+    if manual:
+        _assert_manual_cooldown(pr)
+
+    return summary
+
+
+def _assert_manual_cooldown(pr) -> None:
+    """A double-clicked button must not send twice."""
+
+    last = frappe.db.get_value(
+        LOG, {"payment_request": pr.name, "trigger": "Manual",
+              "status": ["in", ("Queued", "Sent")]},
+        "attempted_on", order_by="attempted_on desc")
+
+    if not last:
+        return
+
+    elapsed = (now_datetime() - get_datetime(last)).total_seconds()
+
+    if elapsed < MANUAL_COOLDOWN_SECONDS:
+        raise Skip(
+            _("A reminder was sent manually {0} seconds ago. Wait {1} seconds "
+              "before sending another.").format(
+                int(elapsed), int(MANUAL_COOLDOWN_SECONDS - elapsed)))
+
+
+def _assert_attempt_abandoned(pr) -> None:
+    """`Processing` means a provider order is open. Ask the provider, not the clock.
+
+    THE RULE THIS ENFORCES. A buyer who abandoned the Razorpay screen should be
+    reminded; a buyer whose payment Razorpay has already captured, but whose
+    settlement callback has not landed yet, must NOT be -- they have paid, and
+    a reminder would be both wrong and alarming.
+
+    Age cannot tell those apart, so it is not used as evidence. The provider is
+    asked, through the SAME read-only client functions the gateway driver
+    already uses. Nothing is written, no provider order is created or mutated,
+    and no provider-attempt lifecycle semantics change: this is a read.
+
+    An inconclusive answer -- unconfigured credentials, a network failure, an
+    unexpected shape -- SKIPS the reminder and records why. Failing closed is
+    the only safe direction: not sending a reminder costs a day, sending one to
+    somebody who just paid costs their trust. The obligation is not excluded
+    permanently either; the next sweep asks again.
+    """
+
+    from yob_storefront.integrations.razorpay import client as razorpay_client
+
+    order_id = pr.get("custom_razorpay_order_id")
+
+    if not order_id:
+        return
+
+    if not razorpay_client.is_configured():
+        raise Skip(_("A provider payment attempt is open and the provider is not "
+                     "configured, so it cannot be verified. Skipped."))
+
+    try:
+        payments = razorpay_client.fetch_order_payments(order_id)
+        items = payments.get("items")
+
+        if items is None:
+            raise ValueError("no items in provider response")
+
+    except Exception as exc:
+        frappe.log_error(
+            f"{pr.name}: provider verification failed before a reminder: {exc}",
+            "YOB Payment Reminder Verification")
+        raise Skip(_("A provider payment attempt is open and could not be "
+                     "verified. Skipped rather than risk reminding a customer "
+                     "who has already paid."))
+
+    for payment in items:
+        if payment.get("status") in ("captured", "authorized"):
+            raise Skip(
+                _("The provider holds a {0} payment for this request that YOB "
+                  "has not recorded yet. Not reminding; settlement will record "
+                  "it.").format(payment.get("status")))
+
+    # Nothing captured or authorised: the attempt really was abandoned, and the
+    # obligation is still owed. Reminding is correct.
+
+
+# =========================================================
+# TEMPLATE RESOLUTION
+# =========================================================
+
+def resolve_template(pr) -> dict:
+    """Pick the message, in the documented priority order.
+
+    1. the Payment Request's own custom subject/HTML, then its chosen template;
+    2. the Customer's reminder template;
+    3. the policy stage's template, then the policy's default;
+    4. the global default on YOB Store Settings.
+
+    A BLANK override falls through. That is what makes the fields usable: an
+    operator clearing a one-off message gets the policy's wording back rather
+    than an empty email.
+
+    Returns ``{"subject": str, "body": str, "source": str, "template": name|None}``
+    with the RAW (unrendered) strings, so the caller renders once against one
+    context and the preview and the send cannot differ.
+    """
+
+    pr = _pr(pr)
+
+    subject = (pr.get(F_SUBJECT) or "").strip()
+    body = (pr.get(F_MESSAGE) or "").strip()
+
+    if body:
+        return {"subject": subject or _default_subject(), "body": body,
+                "source": "Payment Request custom message", "template": None}
+
+    # 1b -- a template chosen on the obligation itself.
+    chosen = pr.get(F_TEMPLATE)
+
+    if chosen:
+        found = _from_template(chosen, subject)
+
+        if found:
+            found["source"] = f"Payment Request template ({chosen})"
+            return found
+
+    # 2 -- the Customer's own template.
+    if pr.party_type == "Customer" and pr.party:
+        customer_template = frappe.db.get_value("Customer", pr.party, CUSTOMER_TEMPLATE)
+
+        if customer_template:
+            found = _from_template(customer_template, subject)
+
+            if found:
+                found["source"] = f"Customer template ({customer_template})"
+                return found
+
+    policy = _policy(pr)
+
+    # 3 -- the stage's template, then the policy default.
+    if policy:
+        stage = stage_for(pr)
+
+        if stage and stage.email_template:
+            found = _from_template(stage.email_template, subject)
+
+            if found:
+                found["source"] = (f"Policy stage template "
+                                   f"({stage.stage_label or stage.idx}: {stage.email_template})")
+                return found
+
+        if policy.default_email_template:
+            found = _from_template(policy.default_email_template, subject)
+
+            if found:
+                found["source"] = f"Policy default template ({policy.default_email_template})"
+                return found
+
+    # 4 -- the global default.
+    global_template = settings().get("default_reminder_email_template")
+
+    if global_template:
+        found = _from_template(global_template, subject)
+
+        if found:
+            found["source"] = f"Store default template ({global_template})"
+            return found
+
+    # Nothing configured anywhere. A built-in fallback, so enabling the feature
+    # before designing a template produces a correct plain message rather than
+    # an error -- and says plainly where it came from.
+    return {"subject": subject or _default_subject(),
+            "body": BUILTIN_BODY,
+            "source": "Built-in fallback (no template configured)",
+            "template": None}
+
+
+def _from_template(name, subject_override):
+    if not frappe.db.exists("Email Template", name):
+        return None
+
+    tpl = frappe.get_cached_doc("Email Template", name)
+    body = (tpl.response_html if tpl.use_html else tpl.response) or ""
+
+    if not body.strip():
+        return None
+
+    return {"subject": subject_override or tpl.subject or _default_subject(),
+            "body": body, "source": None, "template": name}
+
+
+def _default_subject():
+    return "Payment reminder: {{ payment_request }}"
+
+
+#: Deliberately simple, deliberately NOT the house style. It exists so the
+#: feature works before anybody designs a template, and its wording says so in
+#: the log's `template_source`. Real branding belongs in an Email Template.
+BUILTIN_BODY = """<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#1f272e">
+  <p>Dear {{ customer_name }},</p>
+  <p>This is a reminder that <b>{{ remaining_amount }}</b> remains payable
+     against {{ reference_label }}.</p>
+  <table cellpadding="6" cellspacing="0" style="border-collapse:collapse;margin:16px 0">
+    <tr><td style="color:#6b7785">Requested</td><td><b>{{ requested_amount }}</b></td></tr>
+    <tr><td style="color:#6b7785">Collected</td><td>{{ collected_amount }}</td></tr>
+    <tr><td style="color:#6b7785">Remaining</td><td><b>{{ remaining_amount }}</b></td></tr>
+    {% if due_date %}<tr><td style="color:#6b7785">Due</td><td>{{ due_date }}</td></tr>{% endif %}
+  </table>
+  {% if payment_url %}
+  <p><a href="{{ payment_url }}"
+        style="background:#171717;color:#ffffff;padding:10px 18px;border-radius:6px;
+               text-decoration:none;display:inline-block">Pay Now</a></p>
+  {% endif %}
+  <p style="color:#6b7785;font-size:12px">{{ company_name }}</p>
+</div>"""
+
+
+# =========================================================
+# TEMPLATE CONTEXT
+# =========================================================
+
+#: Every variable a reminder template may use. An ALLOWLIST, and the only thing
+#: passed to the renderer.
+#:
+#: Why an explicit dict rather than the Payment Request document: a template is
+#: operator-editable content that ends up in a customer's inbox. Handing it the
+#: document would expose `custom_checkout_token` -- a live bearer credential --
+#: along with every other field, and `frappe.render_template` would happily
+#: interpolate any of them. Everything below is a formatted string or a plain
+#: number, so there is no object to walk, no `frappe` to reach, and no query to
+#: run from inside a template.
+TEMPLATE_VARIABLES = (
+    "customer_name", "company_name", "payment_request", "reference_doctype",
+    "reference_name", "reference_label", "currency", "requested_amount",
+    "collected_amount", "remaining_amount", "payable_amount",
+    "requested_amount_value", "collected_amount_value", "remaining_amount_value",
+    "payable_amount_value", "due_date", "due_date_raw", "days_remaining",
+    "days_overdue", "payment_url", "store_name", "store_logo",
+)
+
+
+def build_context(pr, summary=None, payment_url=None) -> dict:
+    """The restricted context a reminder template is rendered against.
+
+    Money arrives twice on purpose: `*_amount` formatted for a customer to read
+    (currency symbol, thousands separators, the obligation's own currency) and
+    `*_amount_value` as a bare number for a template that wants to do its own
+    arithmetic or comparison.
+    """
+
+    pr = _pr(pr)
+    summary = summary or cs.collection_summary(pr)
+
+    currency = pr.currency
+    offset = day_offset(pr)
+    due = pr.get(F_DUE)
+
+    def money(value):
+        # `fmt_money`, not `frappe.format_value`: the latter routes a Currency
+        # fieldtype through `Meta.get_field_currency`, which needs a real
+        # document to resolve `options` against. This is a plain number plus a
+        # currency code, which is exactly what `fmt_money` takes.
+        return fmt_money(flt(value), currency=currency)
+
+    customer_name = None
+
+    if pr.party_type == "Customer" and pr.party:
+        customer_name = frappe.db.get_value("Customer", pr.party, "customer_name")
+
+    store = settings()
+
+    return {
+        "customer_name": customer_name or pr.party or "",
+        "company_name": pr.company or "",
+        "payment_request": pr.name,
+        "reference_doctype": pr.reference_doctype or "",
+        "reference_name": pr.reference_name or "",
+        "reference_label": (f"{pr.reference_doctype} {pr.reference_name}"
+                            if pr.reference_doctype and pr.reference_name else pr.name),
+        "currency": currency or "",
+        "requested_amount": money(summary["requested_amount"]),
+        "collected_amount": money(summary["collected_amount"]),
+        "remaining_amount": money(summary["remaining_amount"]),
+        "payable_amount": money(summary["payable_now"]),
+        "requested_amount_value": flt(summary["requested_amount"]),
+        "collected_amount_value": flt(summary["collected_amount"]),
+        "remaining_amount_value": flt(summary["remaining_amount"]),
+        "payable_amount_value": flt(summary["payable_now"]),
+        "due_date": frappe.format_value(getdate(due), {"fieldtype": "Date"}) if due else "",
+        "due_date_raw": getdate(due) if due else None,
+        # Both directions, so a template never has to negate a number itself.
+        "days_remaining": (-offset if offset is not None and offset < 0 else 0),
+        "days_overdue": (offset if offset is not None and offset > 0 else 0),
+        "payment_url": payment_url or "",
+        "store_name": store.get("store_name") or "",
+        "store_logo": store.get("store_logo") or "",
+    }
+
+
+#: The renderer. Jinja's own sandbox, seeded ONLY with the allowlist above.
+#:
+#: WHY NOT `frappe.render_template`
+#: --------------------------------
+#: Because it is not restricted. Verified on this bench: a template rendered
+#: through it can evaluate
+#:
+#:     {{ frappe.db.get_value('Customer', 'X', 'customer_name') }}   -> works
+#:     {{ frappe.session.user }}                                     -> works
+#:
+#: Frappe's Jinja environment injects `frappe`, `frappe.db`, `frappe.get_doc`
+#: and more as globals, on top of whatever context it is given. That is
+#: appropriate for print formats and Notifications, which are authored by
+#: System Managers for internal output -- but a reminder body is
+#: operator-editable content whose rendered result is MAILED TO A CUSTOMER, and
+#: arbitrary read access to the database is the one thing it must not have.
+#:
+#: `SandboxedEnvironment` is the established answer and is what Frappe's own
+#: `safe_exec` builds on. With no `frappe` in the context there is nothing to
+#: reach, and the sandbox additionally refuses `__class__`-style escapes.
+#:
+#: `ChainableUndefined` makes an unknown variable -- or an attribute walk such
+#: as `{{ doc.party }}` -- render as empty rather than raise, so a typo in a
+#: template degrades the message instead of failing the reminder.
+#:
+#: `autoescape=False` is deliberate: these templates ARE HTML, and escaping
+#: them would email customers their own markup as text. The values interpolated
+#: into them are server-formatted strings and numbers, not caller input.
+_JINJA = SandboxedEnvironment(autoescape=False, undefined=ChainableUndefined)
+
+
+def render(raw: str, context: dict) -> str:
+    """Render one template string against the restricted context."""
+
+    if not raw:
+        return ""
+
+    allowed = {k: context.get(k) for k in TEMPLATE_VARIABLES}
+
+    try:
+        return _JINJA.from_string(raw).render(allowed)
+    except Exception as exc:
+        # A broken template must not take the reminder down silently, and must
+        # not email half a message either. Reported, and the caller's
+        # `assert_sendable` has already run -- so this surfaces as a Failed log.
+        frappe.log_error(f"Reminder template failed to render: {exc}",
+                         "YOB Payment Reminder Template")
+        raise
+
+
+# =========================================================
+# RECIPIENT AND LINK
+# =========================================================
+
+def resolve_recipient(pr) -> str | None:
+    """The address a reminder goes to: the override, else the Customer's email."""
+
+    pr = _pr(pr)
+    override = (pr.get(F_RECIPIENT) or "").strip()
+
+    if override:
+        return override
+
+    if pr.party_type == "Customer" and pr.party:
+        return frappe.db.get_value("Customer", pr.party, "email_id") or None
+
+    return None
+
+
+def resolve_payment_url(pr, *, create=False) -> tuple[str | None, str]:
+    """The payment link to put in the message, and a note about how it was got.
+
+    `create=False` -- the PREVIEW case -- never mints or rotates a credential.
+    A preview is a read, and rotating a token because somebody looked at a
+    message would invalidate a link the customer may already be holding.
+
+    `create=True` -- the SEND case -- uses the existing credential lifecycle
+    (`issue_public_credential` / `rotate_credential`), which is the same
+    machinery the Desk "Generate Payment Link" action uses. An expired link is
+    ROTATED rather than treated as a closed obligation, exactly as Phase 34
+    established: expiry kills the credential, not the debt.
+    """
+
+    from yob_storefront.services import payment_request_service as prs
+
+    pr = _pr(pr)
+    base = (settings().get("public_base_url") or "").rstrip("/")
+    token = pr.get("custom_checkout_token")
+    expiry = pr.get("custom_checkout_expiry")
+    expired = bool(expiry) and get_datetime(expiry) < now_datetime()
+
+    if not base:
+        return None, _("Public Base URL is not configured in YOB Store Settings, "
+                       "so no payment link can be built.")
+
+    if token and not expired:
+        return f"{base}/payment/{token}", _("Existing payment link.")
+
+    if not create:
+        if token and expired:
+            return None, _("The existing payment link has expired. A fresh link "
+                           "will be issued when the reminder is actually sent.")
+
+        return None, _("No payment link exists yet. One will be issued when the "
+                       "reminder is actually sent.")
+
+    if cs.is_cart_origin(pr):
+        # A storefront obligation's credential is rotated, never re-issued: the
+        # backend issuer deliberately refuses cart-origin requests.
+        token = prs.rotate_credential(pr.name)
+    elif token:
+        token = prs.rotate_credential(pr.name)
+    else:
+        refusal = prs.backend_link_refusal(pr)
+
+        if refusal:
+            return None, refusal
+
+        token = prs.issue_public_credential(pr)["token"]
+
+    if not token:
+        return None, _("A payment link could not be issued.")
+
+    return f"{base}/payment/{token}", _("Payment link issued for this reminder.")
+
+
+# =========================================================
+# COMPOSE
+# =========================================================
+
+def compose(pr, *, create_link=False, summary=None) -> dict:
+    """Everything a reminder needs, rendered once.
+
+    Used by BOTH the preview and the send, which is what makes the preview
+    honest: the only difference between them is `create_link`, and the preview
+    says in `link_note` how the link will be resolved when sending.
+    """
+
+    pr = _pr(pr)
+    summary = summary or cs.collection_summary(pr)
+    url, link_note = resolve_payment_url(pr, create=create_link)
+    chosen = resolve_template(pr)
+    context = build_context(pr, summary, url)
+    stage = stage_for(pr)
+
+    return {
+        "payment_request": pr.name,
+        "recipient": resolve_recipient(pr),
+        "subject": render(chosen["subject"], context),
+        "body": render(chosen["body"], context),
+        "template_source": chosen["source"],
+        "template": chosen["template"],
+        "payment_url": url,
+        "link_note": link_note,
+        "channel": pr.get(F_CHANNEL) or "Email",
+        "summary": summary,
+        "stage_label": (stage.stage_label or f"Row {stage.idx}") if stage else None,
+        "policy": pr.get(F_POLICY),
+        "due_date": pr.get(F_DUE),
+        "context": context,
+    }
+
+
+# =========================================================
+# DISPATCH
+# =========================================================
+
+def _log(pr, *, status, trigger, scheduled_on, composed=None, reason=None,
+         email_queue=None):
+    """Write one history row. Always written, including for a skip."""
+
+    pr = _pr(pr)
+    summary = (composed or {}).get("summary") or {}
+
+    doc = frappe.new_doc(LOG)
+    doc.payment_request = pr.name
+    doc.status = status
+    doc.trigger = trigger
+    doc.channel = (composed or {}).get("channel") or pr.get(F_CHANNEL) or "Email"
+    doc.scheduled_on = scheduled_on
+    doc.attempted_on = now_datetime()
+    doc.recipient = (composed or {}).get("recipient")
+    doc.subject = (composed or {}).get("subject")
+    doc.message = (composed or {}).get("body")
+    doc.template_source = (composed or {}).get("template_source")
+    doc.payment_link = (composed or {}).get("payment_url")
+    doc.policy = (composed or {}).get("policy") or pr.get(F_POLICY)
+    doc.stage_label = (composed or {}).get("stage_label")
+    doc.due_date = (composed or {}).get("due_date") or pr.get(F_DUE)
+    doc.currency = pr.currency
+    doc.requested_amount = summary.get("requested_amount")
+    doc.collected_amount = summary.get("collected_amount")
+    doc.remaining_amount = summary.get("remaining_amount")
+    doc.payable_amount = summary.get("payable_now")
+    doc.failure_reason = reason
+    doc.email_queue = email_queue
+    doc.insert(ignore_permissions=True)
+
+    return doc
+
+
+def _fail(pr, trigger, scheduled_on, composed, reason):
+    """Record a failed attempt and bring the schedule up to date.
+
+    One place, reached by falling out of a handler rather than returning from
+    inside it -- see the note in `send`.
+    """
+
+    log = _log(pr, status="Failed", trigger=trigger, scheduled_on=scheduled_on,
+               composed=composed, reason=reason)
+    refresh_schedule(pr)
+
+    return log
+
+
+def already_logged(pr_name, scheduled_on) -> bool:
+    """Has an automatic reminder already been attempted for this date?
+
+    The idempotency key is (obligation, scheduled date). It makes a repeated
+    scheduler run, a retry after a worker died, and two workers racing all
+    converge on one message -- the second finds the first's row. Checked again
+    under a row lock in `send`, because this read on its own is a race.
+    """
+
+    return bool(frappe.db.exists(LOG, {
+        "payment_request": pr_name,
+        "scheduled_on": scheduled_on,
+        "trigger": "Automatic",
+        "status": ["in", ("Queued", "Sent")],
+    }))
+
+
+def send(pr, *, trigger="Automatic", scheduled_on=None):
+    """Send one reminder, or record why it was not sent. Returns the log row.
+
+    Never raises for an ineligible obligation: a skip is a recorded outcome, not
+    a failure, because the scheduler sweeps many obligations and one that should
+    not be reminded must not stop the rest.
+    """
+
+    pr = _pr(pr)
+    scheduled_on = getdate(scheduled_on or today())
+
+    # SERIALISE on the obligation. Everything below -- the duplicate check, the
+    # eligibility re-read and the insert -- happens while this row is locked, so
+    # two concurrent sweeps cannot both get past the duplicate check.
+    frappe.db.get_value("Payment Request", pr.name, "name", for_update=True)
+    pr.reload()
+
+    if trigger == "Automatic" and already_logged(pr.name, scheduled_on):
+        return None
+
+    try:
+        summary = assert_sendable(pr, manual=(trigger == "Manual"))
+    except Skip as skip:
+        log = _log(pr, status="Skipped", trigger=trigger,
+                   scheduled_on=scheduled_on, reason=str(skip.reason))
+        refresh_schedule(pr)
+        return log
+
+    # A template that cannot render -- a syntax error, or a call to something
+    # outside the allowlist, which the sandbox refuses -- must leave a HISTORY
+    # ROW saying so. Letting it escape would mean an operator sees no reminder
+    # and no reason anywhere.
+    composed = None
+    failure = None
+
+    try:
+        composed = compose(pr, create_link=True, summary=summary)
+    except Exception as exc:
+        frappe.log_error(frappe.get_traceback(), "YOB Payment Reminder Compose")
+        failure = _("The reminder message could not be built: {0}").format(
+            str(exc)[:300])
+
+    if failure is not None:
+        return _fail(pr, trigger, scheduled_on, composed, failure)
+
+    if not composed["recipient"]:
+        log = _log(pr, status="Skipped", trigger=trigger, scheduled_on=scheduled_on,
+                   composed=composed,
+                   reason=_("No recipient: the Customer has no email address and "
+                            "no override is set."))
+        refresh_schedule(pr)
+        return log
+
+    queue = None
+
+    try:
+        queue = frappe.sendmail(
+            recipients=[composed["recipient"]],
+            subject=composed["subject"],
+            message=composed["body"],
+            # The template is the whole email. `raw_html` keeps Frappe from
+            # wrapping an operator's designed layout in its own, which is what
+            # "do not restrict templates to a fixed layout" requires.
+            raw_html=True,
+            with_container=False,
+            # A payment reminder is transactional, not marketing: an
+            # unsubscribe footer on a demand for money would be wrong, and
+            # unsubscribing from it would silently stop a collection process.
+            add_unsubscribe_link=0,
+            # Links the mail to the obligation, so Frappe creates the
+            # Communication and the Payment Request timeline shows it.
+            reference_doctype="Payment Request",
+            reference_name=pr.name,
+            # Queued, not sent inline: the request must not wait on SMTP, and
+            # Frappe's queue already owns retrying.
+            delayed=True,
+            expose_recipients="header",
+        )
+    except Exception as exc:
+        frappe.log_error(frappe.get_traceback(), "YOB Payment Reminder Dispatch")
+        failure = str(exc)[:500]
+
+    if failure is not None:
+        return _fail(pr, trigger, scheduled_on, composed, failure)
+
+    log = _log(pr, status="Queued", trigger=trigger, scheduled_on=scheduled_on,
+               composed=composed,
+               email_queue=getattr(queue, "name", None))
+
+    # Counters and the next date. `db.set_value` rather than a save: an issued
+    # Payment Request must never be rewritten wholesale from an in-memory copy.
+    frappe.db.set_value("Payment Request", pr.name, {
+        F_LAST_SENT: now_datetime(),
+        F_COUNT: int(pr.get(F_COUNT) or 0) + 1,
+    }, update_modified=False)
+    frappe.clear_document_cache("Payment Request", pr.name)
+    pr.reload()
+
+    refresh_schedule(pr)
+
+    return log
+
+
+# =========================================================
+# SCHEDULER
+# =========================================================
+
+def dispatch_due_reminders():
+    """The hourly sweep. ONE job for the whole site, never one per obligation.
+
+    Cheap when there is nothing to do: a single indexed query on the stored
+    `custom_reminder_next_on`, and an immediate return when the site switch is
+    off or the configured hour has not arrived.
+
+    The stored next-date is only a CANDIDATE FILTER. Every obligation it
+    returns is re-derived from scratch by `send` -> `assert_sendable` before
+    anything is emailed, so a stale stored value can cause an obligation to be
+    reconsidered but never a message to go out.
+    """
+
+    if not dispatch_enabled():
+        return
+
+    now = now_datetime()
+
+    if now.hour != dispatch_hour():
+        return
+
+    candidates = frappe.get_all(
+        "Payment Request",
+        filters={
+            F_ENABLED: 1,
+            F_NEXT_ON: ["<=", today()],
+            "docstatus": ["<", 2],
+        },
+        pluck="name",
+        order_by="creation asc",
+        limit_page_length=0,
+    )
+
+    for name in candidates:
+        # Per-obligation isolation. One unreadable request, one provider
+        # timeout or one malformed template must not strand the rest of the
+        # run, so each is committed or rolled back on its own.
+        try:
+            send(name, trigger="Automatic", scheduled_on=today())
+            frappe.db.commit()
+        except Exception:
+            frappe.db.rollback()
+            frappe.log_error(frappe.get_traceback(),
+                             f"YOB Payment Reminder Sweep: {name}")
+
+
+def sync_queued_reminders():
+    """Read delivery outcomes back from Frappe's Email Queue.
+
+    `Queued` only ever means "handed over". This promotes a row to `Sent` when
+    the queue entry itself reports having sent it, and to `Failed` with the
+    queue's own error when it gave up. Nothing here claims delivery or reading:
+    those are facts no part of this system is told.
+    """
+
+    rows = frappe.get_all(
+        LOG, filters={"status": "Queued", "email_queue": ["is", "set"]},
+        fields=["name", "email_queue"], limit_page_length=0)
+
+    for row in rows:
+        queue = frappe.db.get_value(
+            "Email Queue", row.email_queue,
+            ["status", "error", "modified", "retry"], as_dict=True)
+
+        if not queue:
+            continue
+
+        if queue.status == "Sent":
+            frappe.db.set_value(LOG, row.name, {
+                "status": "Sent", "sent_on": queue.modified,
+                "retry_count": queue.retry or 0}, update_modified=False)
+        elif queue.status == "Error":
+            frappe.db.set_value(LOG, row.name, {
+                "status": "Failed", "failure_reason": (queue.error or "")[:500],
+                "retry_count": queue.retry or 0}, update_modified=False)

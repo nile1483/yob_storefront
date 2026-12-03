@@ -28,7 +28,12 @@
   "column_break_footer",
   "footer_menu",
   "payments_section",
-  "allowed_payment_methods"
+  "allowed_payment_methods",
+  "reminders_section",
+  "reminders_enabled",
+  "reminder_dispatch_hour",
+  "column_break_reminders",
+  "default_reminder_email_template"
  ],
  "fields": [
   {
@@ -57,10 +62,10 @@
    "label": "Store Domain"
   },
   {
+   "description": "Canonical customer-facing storefront origin, e.g. https://order.example.com -- scheme required, no path. Every public payment link YOB sends to a customer is built from this value. It is NOT derived from the Desk host, and it is not a security setting: YOB Application domains / allowed_origins remain the access controls. A site_config.json 'yob_public_base_url' overrides it.",
    "fieldname": "public_base_url",
    "fieldtype": "Data",
-   "label": "Public Base URL",
-   "description": "Canonical customer-facing storefront origin, e.g. https://order.example.com -- scheme required, no path. Every public payment link YOB sends to a customer is built from this value. It is NOT derived from the Desk host, and it is not a security setting: YOB Application domains / allowed_origins remain the access controls. A site_config.json 'yob_public_base_url' overrides it."
+   "label": "Public Base URL"
   },
   {
    "fieldname": "column_break_afqy",
@@ -131,21 +136,21 @@
    "label": "Footer"
   },
   {
+   "description": "Shown in the storefront footer. The literal token {year} is left as typed and is resolved by the storefront at render time.",
    "fieldname": "footer_copyright",
    "fieldtype": "Data",
-   "label": "Footer Copyright",
-   "description": "Shown in the storefront footer. The literal token {year} is left as typed and is resolved by the storefront at render time."
+   "label": "Footer Copyright"
   },
   {
    "fieldname": "column_break_footer",
    "fieldtype": "Column Break"
   },
   {
+   "description": "Optional. A second, independent YOB Storefront Menu rendered in the footer. Leave blank for no footer menu.",
    "fieldname": "footer_menu",
    "fieldtype": "Link",
    "label": "Footer Menu",
-   "options": "YOB Storefront Menu",
-   "description": "Optional. A second, independent YOB Storefront Menu rendered in the footer. Leave blank for no footer menu."
+   "options": "YOB Storefront Menu"
   },
   {
    "fieldname": "payments_section",
@@ -161,6 +166,35 @@
    "fieldname": "cart_expiry",
    "fieldtype": "Int",
    "label": "Cart Expiry (Hours)"
+  },
+  {
+   "fieldname": "reminders_section",
+   "fieldtype": "Section Break",
+   "label": "Payment Reminders"
+  },
+  {
+   "description": "The SITE-WIDE switch, and deliberately off by default. Installing or migrating never turns it on. With this off the scheduler does nothing and manual sending is refused, so no customer email can leave until somebody decides it should.",
+   "fieldname": "reminders_enabled",
+   "fieldtype": "Check",
+   "label": "Enable Automatic Payment Reminders"
+  },
+  {
+   "default": "9",
+   "description": "The hour the daily sweep sends at, in the site's own timezone. One sweep per day; the hourly job returns immediately at every other hour.",
+   "fieldname": "reminder_dispatch_hour",
+   "fieldtype": "Int",
+   "label": "Dispatch Hour (0-23, site time)"
+  },
+  {
+   "fieldname": "column_break_reminders",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "The last rung of the template fallback, used when the Payment Request, the Customer and the policy all specify nothing. Design it as an Email Template with Use HTML on.",
+   "fieldname": "default_reminder_email_template",
+   "fieldtype": "Link",
+   "label": "Default Reminder Email Template",
+   "options": "Email Template"
   }
  ],
  "grid_page_length": 50,

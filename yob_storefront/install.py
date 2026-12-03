@@ -481,6 +481,22 @@ def ensure_custom_fields():
                         "revoked by its own hooks."
                     ),
                 },
+
+                # Phase 36B. Rung 2 of the reminder template fallback: a
+                # customer who needs their own wording gets it once here
+                # instead of on every Payment Request issued to them.
+                {
+                    "fieldname": "custom_yob_reminder_email_template",
+                    "label": "YOB Reminder Email Template",
+                    "fieldtype": "Link",
+                    "options": "Email Template",
+                    "insert_after": "custom_yob_storefront_users_html",
+                    "description": (
+                        "Used for this customer's payment reminders when the "
+                        "Payment Request itself does not specify one. Blank "
+                        "falls back to the policy and store templates."
+                    ),
+                },
             ],
             "Payment Request": [
                 {
@@ -642,6 +658,237 @@ def ensure_custom_fields():
                         "YOB collection status, payment link and collection "
                         "history. Rendered from the Payment Request and its YOB "
                         "Payment Records; stores nothing and posts no accounting."
+                    ),
+                },
+
+                # ---------------------------------------------------------
+                # PAYMENT REMINDERS (Phase 36B)
+                # ---------------------------------------------------------
+                #
+                # `allow_on_submit` on every OPERATIONAL field, because the
+                # whole point is that staff keep control after submission: an
+                # obligation is chased for weeks after it is issued, and the
+                # cadence, the wording and the pause have to be changeable
+                # without amending an accounting document.
+                #
+                # `read_only` + NO `allow_on_submit` on every SYSTEM-MAINTAINED
+                # field (status, counters, timestamps), so a counter cannot be
+                # typed over. The service writes those with
+                # `db.set_value(update_modified=False)`, which does not go
+                # through the form.
+                #
+                # `custom_reminders_enabled` has NO default, so it is 0 for
+                # every existing and future request: installing or migrating
+                # this feature cannot start emailing anybody.
+                {
+                    "fieldname": "custom_reminder_section",
+                    "label": "Payment Reminders",
+                    "fieldtype": "Section Break",
+                    "insert_after": "custom_yob_payment_panel",
+                    "collapsible": 1,
+                },
+                {
+                    "fieldname": "custom_reminders_enabled",
+                    "label": "Enable Automatic Reminders",
+                    "fieldtype": "Check",
+                    "insert_after": "custom_reminder_section",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "in_standard_filter": 1,
+                    "description": (
+                        "Off for every request unless somebody turns it on. The "
+                        "site-wide switch in YOB Store Settings must be on too."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_policy",
+                    "label": "Reminder Policy",
+                    "fieldtype": "Link",
+                    "options": "YOB Payment Reminder Policy",
+                    "insert_after": "custom_reminders_enabled",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "depends_on": "custom_reminders_enabled",
+                    "description": "How often to remind, relative to the date below.",
+                },
+                {
+                    "fieldname": "custom_reminder_due_date",
+                    "label": "Due / Renewal / Expiry Date",
+                    "fieldtype": "Date",
+                    "insert_after": "custom_reminder_policy",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "The date the policy measures from. An invoice due date, "
+                        "a domain or subscription expiry, a contract renewal. "
+                        "Without it no schedule applies."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_column_1",
+                    "fieldtype": "Column Break",
+                    "insert_after": "custom_reminder_due_date",
+                },
+                {
+                    "fieldname": "custom_reminder_status",
+                    "label": "Reminder Status",
+                    "fieldtype": "Select",
+                    "options": "\nInactive\nActive\nPaused\nStopped\nCompleted",
+                    "insert_after": "custom_reminder_column_1",
+                    "read_only": 1,
+                    "no_copy": 1,
+                    "in_standard_filter": 1,
+                    "search_index": 1,
+                    "description": (
+                        "Maintained automatically, and separate from collection "
+                        "status. Completed means fully collected; Stopped stops "
+                        "MESSAGES and leaves the obligation and its link intact."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_pause_until",
+                    "label": "Pause Until",
+                    "fieldtype": "Date",
+                    "insert_after": "custom_reminder_status",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "No reminders on or before this date. Resuming never "
+                        "releases the reminders missed while paused."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_stop_after",
+                    "label": "Stop Reminders After",
+                    "fieldtype": "Date",
+                    "insert_after": "custom_reminder_pause_until",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": "Nothing is sent after this date, whatever the policy says.",
+                },
+                {
+                    "fieldname": "custom_reminder_message_section",
+                    "label": "Reminder Message",
+                    "fieldtype": "Section Break",
+                    "insert_after": "custom_reminder_stop_after",
+                    "collapsible": 1,
+                    "depends_on": "custom_reminders_enabled",
+                },
+                {
+                    "fieldname": "custom_reminder_channel",
+                    "label": "Communication Channel",
+                    "fieldtype": "Select",
+                    "options": "Email\nWhatsApp",
+                    "default": "Email",
+                    "insert_after": "custom_reminder_message_section",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": "Email is the only channel implemented in this phase.",
+                },
+                {
+                    "fieldname": "custom_reminder_recipient",
+                    "label": "Recipient Email Override",
+                    "fieldtype": "Data",
+                    "options": "Email",
+                    "insert_after": "custom_reminder_channel",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": "Blank uses the Customer's own email address.",
+                },
+                {
+                    "fieldname": "custom_reminder_email_template",
+                    "label": "Email Template",
+                    "fieldtype": "Link",
+                    "options": "Email Template",
+                    "insert_after": "custom_reminder_recipient",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "Overrides the Customer, policy and store templates for "
+                        "this request only. Blank falls back through them."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_column_2",
+                    "fieldtype": "Column Break",
+                    "insert_after": "custom_reminder_email_template",
+                },
+                {
+                    "fieldname": "custom_reminder_subject",
+                    "label": "Custom Email Subject",
+                    "fieldtype": "Data",
+                    "insert_after": "custom_reminder_column_2",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "Supports the same variables as the message. Blank uses "
+                        "the resolved template's own subject."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_message",
+                    "label": "Custom HTML Message",
+                    "fieldtype": "Text Editor",
+                    "insert_after": "custom_reminder_subject",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "A one-off message for this request, in rich text or raw "
+                        "HTML (use the editor's HTML view). Highest priority of "
+                        "all; clearing it falls back to the templates."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_summary_section",
+                    "label": "Reminder Activity",
+                    "fieldtype": "Section Break",
+                    "insert_after": "custom_reminder_message",
+                    "collapsible": 1,
+                },
+                {
+                    "fieldname": "custom_reminder_last_sent",
+                    "label": "Last Reminder",
+                    "fieldtype": "Datetime",
+                    "insert_after": "custom_reminder_summary_section",
+                    "read_only": 1,
+                    "no_copy": 1,
+                },
+                {
+                    "fieldname": "custom_reminder_count",
+                    "label": "Reminder Count",
+                    "fieldtype": "Int",
+                    "insert_after": "custom_reminder_last_sent",
+                    "read_only": 1,
+                    "no_copy": 1,
+                },
+                {
+                    "fieldname": "custom_reminder_column_3",
+                    "fieldtype": "Column Break",
+                    "insert_after": "custom_reminder_count",
+                },
+                {
+                    "fieldname": "custom_reminder_next_on",
+                    "label": "Next Reminder",
+                    "fieldtype": "Date",
+                    "insert_after": "custom_reminder_column_3",
+                    "read_only": 1,
+                    "no_copy": 1,
+                    "in_standard_filter": 1,
+                    "search_index": 1,
+                    "description": (
+                        "Maintained automatically. The scheduler uses it only to "
+                        "FIND candidates; it re-derives eligibility before "
+                        "sending, so a stale value cannot cause a message."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_panel",
+                    "label": "Reminder History",
+                    "fieldtype": "HTML",
+                    "insert_after": "custom_reminder_next_on",
+                    "description": (
+                        "Reminder schedule and dispatch history, rendered from "
+                        "YOB Payment Reminder Log. Stores nothing."
                     ),
                 },
             ]

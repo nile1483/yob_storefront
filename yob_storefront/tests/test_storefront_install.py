@@ -424,6 +424,10 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
 
     SECTION = "custom_yob_storefront_users_section"
     HTML = "custom_yob_storefront_users_html"
+    #: Phase 36B, fallback rung 2 of the payment reminder template chain: a
+    #: customer who needs their own wording gets it once here rather than on
+    #: every Payment Request issued to them.
+    REMINDER_TEMPLATE = "custom_yob_reminder_email_template"
     TAB = "portal_users_tab"
     LABEL = "YOB Storefront Users"
 
@@ -494,8 +498,14 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
 
     # ------------------------------------------------------- no mirror table
 
-    def test_yob_adds_exactly_these_two_fields_to_customer(self):
-        """A third YOB field on Customer is a design change, not a detail."""
+    def test_yob_adds_exactly_these_three_fields_to_customer(self):
+        """A FURTHER YOB field on Customer is a design change, not a detail.
+
+        This assertion exists to make growth on a dependency DocType
+        deliberate. It was two fields until Phase 36B added the reminder
+        template, which is the kind of decision it is meant to surface -- so
+        the inventory is updated rather than loosened to a subset test.
+        """
 
         yob_fields = frappe.get_all(
             "Custom Field",
@@ -504,7 +514,9 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
 
         self.assertEqual(
             {row.fieldname: row.fieldtype for row in yob_fields},
-            {self.SECTION: "Section Break", self.HTML: "HTML"})
+            {self.SECTION: "Section Break",
+             self.HTML: "HTML",
+             self.REMINDER_TEMPLATE: "Link"})
 
     def test_no_child_table_mirrors_the_access_records(self):
         """`YOB User Application Access` stays the single source of truth.

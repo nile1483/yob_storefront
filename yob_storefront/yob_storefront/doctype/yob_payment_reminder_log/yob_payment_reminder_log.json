@@ -1,0 +1,319 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "hash",
+ "creation": "2026-12-03 09:00:00.000000",
+ "description": "One reminder attempt against one Payment Request, with the exact message that was rendered. An immutable historical snapshot: editing a template later never changes what this says was sent.",
+ "doctype": "DocType",
+ "editable_grid": 0,
+ "engine": "InnoDB",
+ "field_order": [
+  "obligation_section",
+  "payment_request",
+  "customer",
+  "column_break_obligation",
+  "status",
+  "trigger",
+  "channel",
+  "timing_section",
+  "scheduled_on",
+  "attempted_on",
+  "column_break_timing",
+  "sent_on",
+  "retry_count",
+  "message_section",
+  "recipient",
+  "subject",
+  "template_source",
+  "message",
+  "money_section",
+  "currency",
+  "requested_amount",
+  "collected_amount",
+  "column_break_money",
+  "remaining_amount",
+  "payable_amount",
+  "due_date",
+  "policy_section",
+  "policy",
+  "stage_label",
+  "column_break_policy",
+  "payment_link",
+  "delivery_section",
+  "email_queue",
+  "communication",
+  "column_break_delivery",
+  "failure_reason"
+ ],
+ "fields": [
+  {
+   "fieldname": "obligation_section",
+   "fieldtype": "Section Break",
+   "label": "Obligation"
+  },
+  {
+   "fieldname": "payment_request",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Payment Request",
+   "options": "Payment Request",
+   "read_only": 1,
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "description": "Derived from the Payment Request's party. Never accepted from a caller.",
+   "fieldname": "customer",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Customer",
+   "options": "Customer",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_obligation",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Queued",
+   "description": "Queued means handed to Frappe's Email Queue. It is NOT a claim of delivery or reading -- nothing here is confirmed by the provider.",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Queued\nSent\nFailed\nSkipped",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "trigger",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Trigger",
+   "options": "Automatic\nManual",
+   "read_only": 1
+  },
+  {
+   "default": "Email",
+   "description": "Email only in this phase. The field exists so a later channel needs no change to scheduling, eligibility or history.",
+   "fieldname": "channel",
+   "fieldtype": "Select",
+   "in_standard_filter": 1,
+   "label": "Channel",
+   "options": "Email\nWhatsApp",
+   "read_only": 1
+  },
+  {
+   "fieldname": "timing_section",
+   "fieldtype": "Section Break",
+   "label": "Timing"
+  },
+  {
+   "description": "The reminder date this attempt was made FOR, which is what makes a repeat run idempotent.",
+   "fieldname": "scheduled_on",
+   "fieldtype": "Date",
+   "label": "Scheduled For",
+   "read_only": 1
+  },
+  {
+   "fieldname": "attempted_on",
+   "fieldtype": "Datetime",
+   "label": "Attempted On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_timing",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "When Frappe's Email Queue actually sent it, read back from the queue entry. Blank while still queued.",
+   "fieldname": "sent_on",
+   "fieldtype": "Datetime",
+   "label": "Sent On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "retry_count",
+   "fieldtype": "Int",
+   "label": "Retry Count",
+   "read_only": 1
+  },
+  {
+   "fieldname": "message_section",
+   "fieldtype": "Section Break",
+   "label": "Message"
+  },
+  {
+   "fieldname": "recipient",
+   "fieldtype": "Data",
+   "label": "Recipient",
+   "options": "Email",
+   "read_only": 1
+  },
+  {
+   "fieldname": "subject",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Subject",
+   "read_only": 1
+  },
+  {
+   "description": "Which rung of the fallback produced this message.",
+   "fieldname": "template_source",
+   "fieldtype": "Data",
+   "label": "Template Source",
+   "read_only": 1
+  },
+  {
+   "description": "The exact HTML that was rendered for this attempt. Never recomputed.",
+   "fieldname": "message",
+   "fieldtype": "Code",
+   "label": "Rendered Message",
+   "options": "HTML",
+   "read_only": 1
+  },
+  {
+   "fieldname": "money_section",
+   "fieldtype": "Section Break",
+   "label": "Amounts At Sending"
+  },
+  {
+   "fieldname": "currency",
+   "fieldtype": "Link",
+   "label": "Currency",
+   "options": "Currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "requested_amount",
+   "fieldtype": "Currency",
+   "label": "Requested",
+   "options": "currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "collected_amount",
+   "fieldtype": "Currency",
+   "label": "Collected",
+   "options": "currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_money",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "remaining_amount",
+   "fieldtype": "Currency",
+   "label": "Remaining",
+   "options": "currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "payable_amount",
+   "fieldtype": "Currency",
+   "label": "Payable Now",
+   "options": "currency",
+   "read_only": 1
+  },
+  {
+   "fieldname": "due_date",
+   "fieldtype": "Date",
+   "label": "Due / Expiry Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "policy_section",
+   "fieldtype": "Section Break",
+   "label": "Policy"
+  },
+  {
+   "fieldname": "policy",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Policy",
+   "options": "YOB Payment Reminder Policy",
+   "read_only": 1
+  },
+  {
+   "fieldname": "stage_label",
+   "fieldtype": "Data",
+   "label": "Stage",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_policy",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "The link offered in this message. A live bearer credential, which is why this DocType is not readable by storefront roles.",
+   "fieldname": "payment_link",
+   "fieldtype": "Small Text",
+   "label": "Payment Link",
+   "read_only": 1
+  },
+  {
+   "fieldname": "delivery_section",
+   "fieldtype": "Section Break",
+   "label": "Delivery"
+  },
+  {
+   "fieldname": "email_queue",
+   "fieldtype": "Link",
+   "label": "Email Queue",
+   "options": "Email Queue",
+   "read_only": 1
+  },
+  {
+   "fieldname": "communication",
+   "fieldtype": "Link",
+   "label": "Communication",
+   "options": "Communication",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_delivery",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Why this attempt failed, or why it was skipped.",
+   "fieldname": "failure_reason",
+   "fieldtype": "Small Text",
+   "label": "Failure / Skip Reason",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-03 09:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "yob_storefront",
+ "name": "YOB Payment Reminder Log",
+ "naming_rule": "Random",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager"
+  }
+ ],
+ "sort_field": "attempted_on",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 0
+}

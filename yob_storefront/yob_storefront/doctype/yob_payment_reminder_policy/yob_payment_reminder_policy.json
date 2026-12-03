@@ -1,0 +1,151 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "field:policy_name",
+ "creation": "2026-12-03 09:00:00.000000",
+ "description": "A reusable reminder cadence. Says how often to remind, as a function of how far the obligation is from its due/renewal/expiry date. Sends nothing by itself.",
+ "doctype": "DocType",
+ "editable_grid": 0,
+ "engine": "InnoDB",
+ "field_order": [
+  "identity_section",
+  "policy_name",
+  "enabled",
+  "column_break_identity",
+  "description",
+  "schedule_section",
+  "schedule_help",
+  "schedule",
+  "message_section",
+  "default_email_template",
+  "stopping_section",
+  "stop_when_collected",
+  "stop_after_days",
+  "column_break_stopping",
+  "max_reminders"
+ ],
+ "fields": [
+  {
+   "fieldname": "identity_section",
+   "fieldtype": "Section Break",
+   "label": "Policy"
+  },
+  {
+   "fieldname": "policy_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Policy Name",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "default": "1",
+   "description": "A disabled policy stops its obligations reminding without changing any of their settings.",
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Enabled"
+  },
+  {
+   "fieldname": "column_break_identity",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "description",
+   "fieldtype": "Small Text",
+   "label": "Description"
+  },
+  {
+   "fieldname": "schedule_section",
+   "fieldtype": "Section Break",
+   "label": "Reminder Schedule"
+  },
+  {
+   "fieldname": "schedule_help",
+   "fieldtype": "HTML",
+   "label": "Schedule Help",
+   "options": "<p class=\"text-muted small\">Each row is a period measured in days from the obligation's <b>Due / Renewal / Expiry Date</b>. <b>Negative is before, 0 is the due date, positive is after.</b> Periods must not overlap. A date outside every period sends nothing, which is how a policy stops.</p><p class=\"text-muted small\">Example &mdash; a subscription renewal that chases harder as expiry approaches:<br><code>-30 &rarr; -16 every 7</code> &nbsp; <code>-15 &rarr; -8 every 3</code> &nbsp; <code>-7 &rarr; -4 every 2</code> &nbsp; <code>-3 &rarr; 0 every 1</code> &nbsp; <code>1 &rarr; 10 every 2</code>. Nothing beyond day 10, so reminders stop there.</p>"
+  },
+  {
+   "fieldname": "schedule",
+   "fieldtype": "Table",
+   "label": "Schedule",
+   "options": "YOB Payment Reminder Stage",
+   "reqd": 1
+  },
+  {
+   "fieldname": "message_section",
+   "fieldtype": "Section Break",
+   "label": "Message"
+  },
+  {
+   "description": "Used when the Payment Request and the Customer do not specify one. A stage row may override it for its own period.",
+   "fieldname": "default_email_template",
+   "fieldtype": "Link",
+   "label": "Default Email Template",
+   "options": "Email Template"
+  },
+  {
+   "fieldname": "stopping_section",
+   "fieldtype": "Section Break",
+   "label": "Stopping Conditions"
+  },
+  {
+   "default": "1",
+   "description": "Stop as soon as YOB has collected the full requested amount. Collection is always re-checked at send time regardless of this setting.",
+   "fieldname": "stop_when_collected",
+   "fieldtype": "Check",
+   "label": "Stop When Fully Collected"
+  },
+  {
+   "description": "Stop this many days after the due date. 0 means the schedule's own last period decides.",
+   "fieldname": "stop_after_days",
+   "fieldtype": "Int",
+   "label": "Stop After (days past due)"
+  },
+  {
+   "fieldname": "column_break_stopping",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Stop after this many reminders have been sent for one obligation. 0 means no limit.",
+   "fieldname": "max_reminders",
+   "fieldtype": "Int",
+   "label": "Maximum Reminders"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-03 09:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "yob_storefront",
+ "name": "YOB Payment Reminder Policy",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}
