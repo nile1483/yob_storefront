@@ -510,9 +510,13 @@ class PublicConfigCase(BrandingBase):
     APPROVED = {"store_name", "store_logo", "footer_copyright", "footer_menu"}
 
     #: Everything the AUTHENTICATED config carries that a visitor must not see.
+    #:
+    #: `default_terms_page` / `default_privacy_page` left this tuple in Phase
+    #: 36C because they left the authenticated config too -- asserting that a
+    #: field which no longer exists anywhere does not leak would pass
+    #: vacuously, which is worse than not asserting it.
     AUTHENTICATED_ONLY = ("company", "default_warehouse", "default_currency",
-                          "default_price_list", "default_terms_page",
-                          "default_privacy_page", "allow_guest_purchase",
+                          "default_price_list", "allow_guest_purchase",
                           "allowed_payment_modes", "store_domain")
 
     def test_a_guest_can_read_the_public_config(self):
@@ -564,6 +568,37 @@ class PublicConfigCase(BrandingBase):
         for field in self.AUTHENTICATED_ONLY:
             self.assertNotIn(field, payload,
                              f"{field} leaked to the public shell")
+
+    def test_the_retired_legal_page_fields_are_gone(self):
+        """Phase 36C removed two obsolete published fields.
+
+        They linked Frappe `Web Page` records, were published by `get_config`,
+        and were read by nothing -- the Angular contract mirror had already
+        annotated them "Dead configuration". Merchant legal pages are
+        `YOB Storefront Page` documents reached through the footer menu.
+
+        Asserted on BOTH the DocType and the published response, because
+        removing the field while leaving the projection would answer `None`
+        for a key the contract no longer declares.
+        """
+
+        meta = frappe.get_meta("YOB Store Settings")
+        payload = self.payload(self.config())
+
+        for field in ("default_terms_page", "default_privacy_page"):
+            self.assertIsNone(meta.get_field(field),
+                              f"{field} is still a Store Settings field")
+            self.assertNotIn(field, payload,
+                             f"{field} is still published by get_config")
+
+        # The section that held them held nothing else, so it went too.
+        self.assertIsNone(meta.get_field("legal_and_pages_section"),
+                          "the empty Legal and Pages section survived")
+
+        # And the configuration that REPLACES them is untouched.
+        self.assertIsNotNone(meta.get_field("footer_menu"))
+        self.assertIn("footer_menu", payload)
+        self.assertIn("footer_copyright", payload)
 
     def test_the_public_projection_is_explicit_not_a_doc_dump(self):
         """A new Store Settings field must not appear here by accident."""

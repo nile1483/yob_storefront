@@ -275,8 +275,8 @@ Classification from a grep of every field name across all non-test source.
 | `store_name` | **ACTIVE / OPTIONAL** | published by `api/cms.py` for the SPA header. `reqd` in the DocType |
 | `store_domain` | **ACTIVE / OPTIONAL** | published by `api/cms.py`. **Not a security control** — the domain check uses `YOB Application.domains` |
 | `store_logo` | **ACTIVE / OPTIONAL** | published by `api/cms.py` |
-| `default_terms_page` | **ACTIVE / OPTIONAL** | published by `api/cms.py` |
-| `default_privacy_page` | **ACTIVE / OPTIONAL** | published by `api/cms.py` |
+| ~~`default_terms_page`~~ | **REMOVED (Phase 36C)** | linked a Frappe `Web Page`, was published by `api/cms.py`, was read by nothing. Merchant legal pages are `YOB Storefront Page` documents reached through `footer_menu` and `/pages/:slug`. Existing `Web Page` records were not deleted |
+| ~~`default_privacy_page`~~ | **REMOVED (Phase 36C)** | as above |
 | `allow_guest_purchase` | **PUBLISHED BUT NOT ENFORCED** | the **only** reference is `api/cms.py:50`, which publishes it to the client. **No server-side code gates on it.** Treat it as informational; do not rely on it to permit or forbid guest purchase |
 | **`default_warehouse`** | **LEGACY / INERT** | the only reference is the echo in `api/cms.py:45`. It is **not** in the warehouse resolution chain (§10). Leave it blank |
 | **`allowed_payment_methods`** | **LEGACY / INERT** | **no runtime read at all.** `api/cms.py:51` reads a different key (`allowed_payment_modes`) that does not exist on the DocType, so it always yields `[]`. Payment eligibility comes entirely from `Payment Method Assignment` (§12) |

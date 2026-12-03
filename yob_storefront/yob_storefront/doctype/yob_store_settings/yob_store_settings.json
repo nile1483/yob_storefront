@@ -19,10 +19,6 @@
   "column_break_huyt",
   "default_warehouse",
   "allow_guest_purchase",
-  "legal_and_pages_section",
-  "default_terms_page",
-  "column_break_nabl",
-  "default_privacy_page",
   "footer_section",
   "footer_copyright",
   "column_break_footer",
@@ -110,27 +106,6 @@
    "label": "Allow Guest Purchase"
   },
   {
-   "fieldname": "legal_and_pages_section",
-   "fieldtype": "Section Break",
-   "label": "Legal and Pages"
-  },
-  {
-   "fieldname": "default_terms_page",
-   "fieldtype": "Link",
-   "label": "Default Terms Page",
-   "options": "Web Page"
-  },
-  {
-   "fieldname": "column_break_nabl",
-   "fieldtype": "Column Break"
-  },
-  {
-   "fieldname": "default_privacy_page",
-   "fieldtype": "Link",
-   "label": "Default Privacy Page",
-   "options": "Web Page"
-  },
-  {
    "fieldname": "footer_section",
    "fieldtype": "Section Break",
    "label": "Footer"
@@ -201,7 +176,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-07-17 10:39:50.638477",
+ "modified": "2026-12-03 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "yob_storefront",
  "name": "YOB Store Settings",

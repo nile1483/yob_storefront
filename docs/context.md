@@ -730,6 +730,46 @@ Email only. `channel` exists on the log and the Payment Request so scheduling,
 eligibility and history are already channel-independent when WhatsApp is added.
 No WhatsApp API or Meta integration exists.
 
+## Merchant legal pages: one mechanism (Phase 36C)
+
+`YOB Store Settings.default_terms_page` and `default_privacy_page` were removed,
+along with the `Legal and Pages` section that held nothing else, and the two
+keys they contributed to `cms.get_config` (**OpenAPI 3.18.0**).
+
+They were `Link` fields pointing at Frappe's standard `Web Page` DocType. They
+were published to clients and **read by nothing** -- no backend path resolved
+them, and the Angular contract mirror had already annotated them
+*"Dead configuration"*. An administrator who set `Default Terms Page` was
+configuring something the storefront would never read, next to a footer menu
+that it did.
+
+The settled architecture, which is unchanged by this phase except for having one
+fewer competing mechanism:
+
+```text
+content        YOB Storefront Page              published, slug-addressed
+footer links   YOB Storefront Menu              merchant decides which appear
+active menu    YOB Store Settings.footer_menu   merchant names the menu
+public route   /pages/:slug                     Phase 35A
+```
+
+**No `Web Page` record was deleted** and no content was migrated: the two models
+are not equivalent, and inventing a slug for a merchant's existing page would be
+worse than leaving it where they put it.
+
+A removal from a published response is formally breaking, hence the minor
+version bump and the changelog entry -- but nothing consumed either field, so no
+client needs a fallback. `test_storefront_branding` pins the removal on **both**
+the DocType and the response, because deleting the field while leaving the
+projection would publish a key the contract no longer declares.
+
+The hardcoded Angular `Terms` footer link is redundant with the configurable
+footer menu and is handed off for removal in
+`frontend-api-handoff/PHASE-36C-ANGULAR-HANDOFF.md`. It was confirmed to have no
+separate application-level purpose: the `/terms` component is a placeholder whose
+own comment says it exists only "until a backend contract exists" for page
+content, and `cms.get_public_page` has been that contract since Phase 35A.
+
 ## Catalog listing (Phase 22B-1, retired legacy path in 22B-3)
 
 Responsibilities are now split cleanly, and there is only one product path.

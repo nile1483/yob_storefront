@@ -64,8 +64,17 @@ def get_config(auth_context=None):
             "default_warehouse": settings.get("default_warehouse"),
             "default_currency": settings.get("default_currency"),
             "default_price_list": settings.get("default_price_list"),
-            "default_terms_page": settings.get("default_terms_page"),
-            "default_privacy_page": settings.get("default_privacy_page"),
+            # `default_terms_page` / `default_privacy_page` were REMOVED in
+            # Phase 36C (OpenAPI 3.18.0). They linked Frappe `Web Page` records,
+            # were published here, and were consumed by nothing -- the Angular
+            # contract mirror had already annotated them "Dead configuration".
+            #
+            # Merchant legal and informational pages are `YOB Storefront Page`
+            # documents, reached through the footer menu
+            # (`YOB Store Settings.footer_menu`) and the public `/pages/:slug`
+            # route. Two mechanisms for one job confused administrators about
+            # which one the storefront actually read; now there is one.
+            # Existing `Web Page` records are untouched.
             # Phase 35A, both optional and both blank on an unconfigured site.
             # `footer_copyright` is returned EXACTLY as typed -- a `{year}`
             # token is the storefront's to resolve, not the server's, so no

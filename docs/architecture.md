@@ -70,8 +70,6 @@ Important fields:
 - `default_price_list`
 - `default_warehouse`
 - `allow_guest_purchase`
-- `default_terms_page`
-- `default_privacy_page`
 - `allowed_payment_methods`
 - `cart_expiry`
 

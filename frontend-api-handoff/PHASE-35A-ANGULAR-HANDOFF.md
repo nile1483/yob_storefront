@@ -196,10 +196,14 @@ renders through both will legitimately show fewer blocks to a visitor.
 * The `ContentBlock` union, `section_style`, `content_width` — unchanged.
 * The Menu Item destination model — `Storefront Page` was already a destination
   type; no new type was added.
-* `default_terms_page` / `default_privacy_page` in `get_config` — still present
-  and still `null`. They are **dead configuration** (links to Frappe `Web Page`
-  that nothing resolves) and are **not** the mechanism for this phase. Do not
-  start consuming them; their removal is proposed as separate cleanup.
+* `default_terms_page` / `default_privacy_page` in `get_config` — were still
+  present and `null` at the time of this phase. They were **dead configuration**
+  (links to Frappe `Web Page` that nothing resolves) and were **not** the
+  mechanism for this phase.
+
+  **They were REMOVED in Phase 36C / OpenAPI 3.18.0.** See
+  `PHASE-36C-ANGULAR-HANDOFF.md`; this paragraph is kept as the record of what
+  the contract said when Phase 35A shipped.
 
 ---
 

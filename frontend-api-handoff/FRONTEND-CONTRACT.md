@@ -691,8 +691,14 @@ counts that parent.
 
 **`cms.get_config`** returns `store_name`, `default_currency`,
 `default_price_list`, `company`, `store_domain`, `store_logo`,
-`default_terms_page`, `default_privacy_page`, `allow_guest_purchase`,
+`footer_copyright`, `footer_menu`, `allow_guest_purchase`,
 `default_warehouse`, `allowed_payment_modes`.
+
+> **`default_terms_page` and `default_privacy_page` were REMOVED in 3.18.0.**
+> They linked Frappe `Web Page` records, were published here, and were consumed
+> by nothing. Merchant legal and informational pages are `YOB Storefront Page`
+> documents, reached through the footer menu (`footer_menu`) and the public
+> `/pages/:slug` route.
 
 > **`default_warehouse` is inert — do not use it.** The backend resolves the
 > warehouse for every transaction through ERPNext itself, and no pricing, cart,

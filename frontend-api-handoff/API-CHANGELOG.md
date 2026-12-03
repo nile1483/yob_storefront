@@ -10,6 +10,66 @@ Where nothing changed, nothing is listed.
 
 ---
 
+## 0. Retired legal-page configuration (OpenAPI 3.18.0)
+
+**BREAKING for a client that reads either removed field**, though in practice
+no client does — the Angular contract mirror already annotated both as
+*"Dead configuration"*.
+
+### `cms.get_config` no longer returns two fields
+
+**OLD** — the authenticated config carried, among the rest:
+
+```json
+{
+  "default_terms_page": null,
+  "default_privacy_page": null
+}
+```
+
+Both were `Link` fields on `YOB Store Settings` pointing at Frappe's standard
+`Web Page` DocType. Both were published here. **Neither was consumed by
+anything** — no backend path read them, and the storefront never resolved them.
+
+**CURRENT** — both keys are absent from the response, and both fields are gone
+from `YOB Store Settings`. The now-empty `Legal and Pages` section went with
+them.
+
+**FRONTEND ACTION**
+
+1. Delete `default_terms_page` and `default_privacy_page` from the
+   `StoreConfig` type and from every fixture and mirror that names them
+   (`store-config.types.ts`, `store-config.testing.ts`, `store-config.spec.ts`,
+   `mock-api/fixtures/cms.fixture.ts`).
+2. Nothing else. No behaviour depended on them, so no fallback is needed.
+
+### Why they went
+
+There were two mechanisms for one job, and only one of them worked. Merchant
+legal and informational pages are **`YOB Storefront Page`** documents:
+
+```text
+content      YOB Storefront Page            (published, slug-addressed)
+footer links YOB Storefront Menu            (merchant decides which appear)
+active menu  YOB Store Settings.footer_menu (merchant names the menu)
+route        /pages/:slug                   (public, Phase 35A)
+```
+
+An administrator setting `Default Terms Page` was configuring something the
+storefront would never read. Removing it leaves one answer to "how do I publish
+my terms?"
+
+**Existing `Web Page` records are untouched** — nothing was deleted, and a
+merchant who had content there can copy it into a `YOB Storefront Page`.
+
+### Not changed
+
+`footer_menu`, `footer_copyright`, `store_logo`, the `YOB Storefront Page`
+content model, public and authenticated page access, `/pages/:slug` routing,
+header navigation, payments and payment reminders are all untouched.
+
+---
+
 ## 0. A public storefront shell (OpenAPI 3.17.0)
 
 **Additive.** Two new guest endpoints. Nothing existing changed, and neither
