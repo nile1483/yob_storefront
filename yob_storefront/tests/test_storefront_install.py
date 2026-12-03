@@ -16,6 +16,8 @@ the harder half: `create_custom_fields` updates a field DEFINITION but must neve
 touch stored VALUES.
 """
 
+import pathlib
+import re
 import unittest
 
 import frappe
@@ -720,3 +722,159 @@ class PaymentRecordNavigationCase(unittest.TestCase):
         for forbidden in ("Guest", "YOB Storefront Buyer", "YOB Payment Processor"):
             self.assertNotIn(forbidden, granted,
                              f"{forbidden} gained access to collection records")
+
+
+# =========================================================
+# doctype_js SCOPE ISOLATION (Phase 36 hotfix)
+# =========================================================
+
+class DoctypeJsScopeIsolationCase(unittest.TestCase):
+    """Two `doctype_js` files for one DocType share ONE browser scope.
+
+    THE DEFECT THIS PREVENTS
+    ------------------------
+    `frappe/desk/form/meta.py::Meta._add_code` concatenates every `doctype_js`
+    file registered for a DocType into a single `__js` string:
+
+        self.set(fieldname, existing + comment + js + sourceURL)
+
+    That blob is executed as ONE script, so two files declaring the same
+    top-level name collide. Phase 36B added a second Payment Request script and
+    both declared `const API`, which is a fatal
+    `SyntaxError: Identifier 'API' has already been declared` -- the whole blob
+    failed to parse, NEITHER file's `frappe.ui.form.on` registration ran, and
+    the Payment Request form rendered blank in production.
+
+    `function` declarations are worse than fatal, they are silent: `money`,
+    `draw` and `draw_history` existed in both files and the later one simply
+    won, so one panel would quietly render the other's markup.
+
+    A pure-text check on purpose -- no Node, so it runs in the normal backend
+    suite. It looks for declarations at column 0, which is exactly what an
+    IIFE-wrapped file has none of.
+    """
+
+    #: Matches a declaration at column 0.
+    #:
+    #: Column position alone is NOT scope: these files are wrapped in an IIFE
+    #: without re-indenting the body, so a one-line hotfix stays a one-line
+    #: diff instead of a whole-file reformat. `_is_scope_isolated` therefore
+    #: decides isolation structurally, and this pattern is only consulted for
+    #: files that are NOT wrapped.
+    DECL = re.compile(
+        r"^(?:export\s+)?(?:async\s+)?(?:const|let|var|function|class)\s+"
+        r"([A-Za-z_$][\w$]*)", re.MULTILINE)
+
+    #: A file whose executable code is entirely inside an IIFE exposes nothing.
+    IIFE_OPEN = re.compile(r"^\(\s*(?:async\s+)?function\s*\w*\s*\(", re.MULTILINE)
+
+    @staticmethod
+    def _hooked_doctype_js():
+        """{doctype: [absolute path, ...]} exactly as the hook declares it."""
+
+        app_root = pathlib.Path(frappe.get_app_path("yob_storefront"))
+        hook = frappe.get_hooks("doctype_js", app_name="yob_storefront") or {}
+        out = {}
+
+        for doctype, value in hook.items():
+            paths = value if isinstance(value, (list, tuple)) else [value]
+            out[doctype] = [app_root / p for p in paths]
+
+        return out
+
+    def _is_scope_isolated(self, path):
+        """Is every statement in this file inside one IIFE?
+
+        Structural, not indentation-based: the first line of executable code
+        opens an IIFE and the last closes it, so nothing in between can reach
+        the shared scope regardless of how it is indented.
+        """
+
+        lines = []
+
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+
+            if not line or line.startswith("//"):
+                continue
+
+            lines.append(line)
+
+        if not lines:
+            return True
+
+        return bool(self.IIFE_OPEN.match(lines[0])) and lines[-1] == "})();"
+
+    def _exposed_names(self, path):
+        """Names this file puts into the SHARED scope. Empty when isolated."""
+
+        if self._is_scope_isolated(path):
+            return set()
+
+        return set(self.DECL.findall(path.read_text(encoding="utf-8")))
+
+    def test_no_two_doctype_js_files_share_a_top_level_name(self):
+        """The general invariant, for every DocType the hook registers."""
+
+        collisions = []
+
+        for doctype, paths in self._hooked_doctype_js().items():
+            if len(paths) < 2:
+                continue
+
+            seen = {}
+
+            for path in paths:
+                for name in self._exposed_names(path):
+                    if name in seen:
+                        collisions.append(
+                            f"{doctype}: '{name}' declared in both "
+                            f"{seen[name].name} and {path.name}")
+                    else:
+                        seen[name] = path
+
+        self.assertEqual(
+            collisions, [],
+            "doctype_js files for one DocType are concatenated into a single "
+            "script, so a shared top-level name collides:\n"
+            + "\n".join(collisions))
+
+    def test_payment_request_scripts_are_scope_isolated(self):
+        """Each Payment Request script must expose NOTHING at top level."""
+
+        paths = self._hooked_doctype_js().get("Payment Request", [])
+
+        self.assertGreaterEqual(len(paths), 2,
+                                "expected the panel and reminder scripts")
+
+        for path in paths:
+            self.assertTrue(path.exists(), f"{path} is registered but missing")
+            self.assertTrue(
+                self._is_scope_isolated(path),
+                f"{path.name} is not wrapped in an IIFE, so its declarations "
+                f"reach the scope it shares with every other Payment Request "
+                f"doctype_js file")
+            self.assertEqual(self._exposed_names(path), set())
+
+    def test_the_combined_payment_request_script_declares_nothing_globally(self):
+        """Concatenated in the real hook order, as Frappe assembles it."""
+
+        paths = self._hooked_doctype_js().get("Payment Request", [])
+        blob = ""
+        exposed = set()
+
+        for path in paths:
+            blob += (f"\n\n/* Adding {path.name} */\n\n"
+                     + path.read_text(encoding="utf-8"))
+            exposed |= self._exposed_names(path)
+
+        self.assertEqual(
+            exposed, set(),
+            "the combined Payment Request script exposes names to the shared "
+            "scope, so two files can collide in one browser scope")
+
+        # Both must still register a form handler -- isolation must not have
+        # hidden the registrations, which are calls rather than declarations.
+        self.assertEqual(
+            blob.count("frappe.ui.form.on('Payment Request'"), len(paths),
+            "every Payment Request script must register its own form handler")

@@ -27,6 +27,29 @@
 // Follows the same `doctype_js` + HTML-field pattern as
 // `customer_storefront_users.js`.
 
+// SCOPE ISOLATION (Phase 36 hotfix). Frappe concatenates EVERY `doctype_js`
+// file registered for one DocType into a SINGLE script -- see
+// `frappe/desk/form/meta.py::Meta._add_code`, which does
+// `self.set(fieldname, existing + comment + js + sourceURL)` -- so all of these
+// files share one top-level scope in the browser.
+//
+// This file and `payment_request_reminders.js` both declared a top-level
+// `const API`. In one scope that is a fatal
+// `SyntaxError: Identifier 'API' has already been declared`: the ENTIRE
+// combined script fails to parse, so neither file's `frappe.ui.form.on`
+// registration runs and the Payment Request form renders blank. The two also
+// share `money`, `draw` and `draw_history`, which silently overrode each other
+// (the later file winning) even when parsing succeeded.
+//
+// The IIFE below makes every name in this file private to it.
+// `frappe.ui.form.on(...)` still registers normally -- it is a function call,
+// not a declaration, so scope does not affect it.
+//
+// The body is deliberately left at its original indentation: re-indenting
+// ~360 lines would bury a one-line hotfix in a whole-file diff.
+(function () {
+	'use strict';
+
 const API = 'yob_storefront.desk.payment_request';
 
 const STATUS_STYLE = {
@@ -385,3 +408,4 @@ function reverse_dialog(frm, record) {
 
 	dialog.show();
 }
+})();
