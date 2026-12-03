@@ -33,9 +33,11 @@ from yob_storefront.integrations.gateways.base import (
     ProviderPreflightFailed,
 )
 from yob_storefront.integrations.gateways.razorpay_gateway import RazorpayGateway
+from yob_storefront.tests.payment_fixtures import (
+    PUBLISHED_PROCESS_PAYMENT_KEYS,
+)
 from yob_storefront.tests.test_payment_cutover import CutoverCase, FakeRazorpay
 from yob_storefront.tests.test_payment_lifecycle import _error_code
-
 
 def _details(response) -> dict:
     return response["errors"][0].get("details") or {}
@@ -193,10 +195,7 @@ class EndpointPreflightCase(CutoverCase):
         response = self.pay(data["token"], "Razorpay")
 
         self.assertIsNone(_error_code(response), f"unexpected: {response}")
-        self.assertEqual(
-            set(response["data"]),
-            {"payment_method", "razorpay_key", "order_id", "amount",
-             "currency", "sales_order", "payment_request"})
+        self.assertEqual(set(response["data"]), PUBLISHED_PROCESS_PAYMENT_KEYS)
         self.assertEqual(frappe.db.get_value("Cart", cart.name, "status"), "Ordered")
 
     def test_provider_failure_after_commitment_still_keeps_the_order(self):
@@ -572,10 +571,7 @@ class DelegatedOrderCreationCase(CutoverCase):
 
         response = self.pay(data["token"], "Razorpay")
 
-        self.assertEqual(
-            set(response["data"]),
-            {"payment_method", "razorpay_key", "order_id", "amount",
-             "currency", "sales_order", "payment_request"})
+        self.assertEqual(set(response["data"]), PUBLISHED_PROCESS_PAYMENT_KEYS)
         # No Integration Request identifier may leak into the SPA contract.
         self.assertNotIn("integration_request", str(response["data"]).lower())
 
@@ -850,7 +846,4 @@ class CreationClaimCase(CutoverCase):
 
         response = self.pay(data["token"], "Razorpay")
 
-        self.assertEqual(
-            set(response["data"]),
-            {"payment_method", "razorpay_key", "order_id", "amount",
-             "currency", "sales_order", "payment_request"})
+        self.assertEqual(set(response["data"]), PUBLISHED_PROCESS_PAYMENT_KEYS)

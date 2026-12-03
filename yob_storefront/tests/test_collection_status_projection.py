@@ -19,6 +19,7 @@ the debt; an expired link on an unpaid obligation is still `Unpaid`.
 import ast
 import pathlib
 import unittest
+from unittest.mock import patch
 
 import frappe
 
@@ -27,6 +28,9 @@ from yob_storefront.tests import payment_fixtures as fx
 
 FIELD = cs.COLLECTION_STATUS_FIELD
 APP = pathlib.Path(frappe.get_app_path("yob_storefront"))
+
+#: Per-test savepoint name, so a cleanup cannot collide with a nested one.
+SAVEPOINT = "yob_projection_case"
 
 
 def stored(pr_name):
@@ -41,11 +45,58 @@ class ProjectionBase(unittest.TestCase):
 
     def setUp(self):
         frappe.set_user("Administrator")
-        self.addCleanup(frappe.db.rollback)
+
+        # COMMIT GUARD (Phase 36A.2), and not a theoretical one. `BackfillCase`
+        # executes a real migration patch, and a migration legitimately calls
+        # `frappe.db.commit()` -- twice, per batch and once at the end. A real
+        # commit inside a test ENDS the transaction, which left the rollback
+        # below with nothing to undo and leaked this suite's fixtures into the
+        # test site: a SUBMITTED Sales Order, its Payment Request and any
+        # collection record, four times per run, accumulating until an unrelated
+        # customer-target assertion started failing.
+        #
+        # This is the same guard `LifecycleCase` already applies for the
+        # deliberate commit in the Razorpay path, and for the same reason: no
+        # test here needs durability, every one needs isolation. Recording
+        # rather than suppressing keeps the commit OBSERVABLE, so a test can
+        # still prove the patch reached its commit boundary -- see
+        # `BackfillCase.test_the_backfill_commits_its_work`. The production
+        # patch is NOT modified to suit the tests.
+        #
+        # Installed before any fixture exists, so nothing created in this
+        # setUp can escape either.
+        self.commits = []
+        self._commit_patch = patch.object(
+            frappe.db, "commit", side_effect=lambda: self.commits.append(True))
+        self._commit_patch.start()
+
+        # LIFO: _restore runs first, then clear_cache, and the patch is lifted
+        # LAST so nothing can commit while the transaction is being unwound.
+        self.addCleanup(self._commit_patch.stop)
         self.addCleanup(frappe.clear_cache)
+        self.addCleanup(self._restore)
+
+        frappe.db.savepoint(SAVEPOINT)
 
         self.so = fx.make_sales_order(qty=4)
         self.pr = fx.make_backend_payment_request(self.so)
+
+    def _restore(self):
+        """Roll back to the savepoint, or the whole transaction if it is gone.
+
+        A full rollback is the STRONGER cleanup here, not a weaker one: commit
+        is a recorder for the life of the test, so nothing this suite does is
+        ever durable and unwinding everything returns the database to its
+        pre-test state. The fallback exists because a code path that calls
+        `frappe.db.rollback()` itself destroys the savepoint, after which asking
+        for it again raises and every later test fails in teardown instead of on
+        its own merits.
+        """
+
+        try:
+            frappe.db.rollback(save_point=SAVEPOINT)
+        except Exception:
+            frappe.db.rollback()
 
     def assertProjected(self, expected, pr=None):
         """The stored value, AND agreement with the live authority."""
@@ -386,6 +437,66 @@ class RefreshMechanicsCase(ProjectionBase):
 # =========================================================
 
 class BackfillCase(ProjectionBase):
+    def test_the_backfill_commits_its_work(self):
+        """The commit guard must not make the commit invisible.
+
+        A migration SHOULD commit -- `backfill_collection_status` does so per
+        batch and once at the end, so a large production table neither holds
+        one enormous transaction nor replays everything if interrupted. The
+        Phase 36A.2 guard records those calls instead of executing them, which
+        is what keeps the suite isolated; this test is what stops the guard
+        from quietly becoming a licence for the patch to stop committing at all.
+
+        Asserting the RECORD, not durability. Durability is the one property a
+        test must not demand, because demanding it is what leaked fixtures.
+        """
+
+        from yob_storefront.patches.v1_0 import backfill_collection_status
+
+        self.assertEqual(self.commits, [],
+                         "something committed before the patch ran")
+
+        backfill_collection_status.execute()
+
+        self.assertTrue(
+            self.commits,
+            "the backfill no longer commits; a large table would run in one "
+            "transaction and replay entirely if interrupted")
+
+    def test_an_incomplete_backfill_still_commits_before_it_raises(self):
+        """The partial-commit behaviour stays OBSERVABLE under the guard.
+
+        This is the transaction-related property the guard could most easily
+        have concealed. The patch commits completed batches and only then
+        raises, so an interrupted migration leaves the rows it managed
+        projected and is re-run safely -- that is deliberate, and documented as
+        idempotent. If the guard had hidden it, a later change could have moved
+        the raise before the commit without any test noticing.
+        """
+
+        from yob_storefront.patches.v1_0 import backfill_collection_status as bf
+
+        original = bf.refresh_collection_status
+        seen = []
+
+        def fail_after_first(name):
+            seen.append(name)
+            if len(seen) > 1:
+                raise RuntimeError("simulated projection failure")
+            return original(name)
+
+        bf.refresh_collection_status = fail_after_first
+        self.addCleanup(
+            lambda: setattr(bf, "refresh_collection_status", original))
+
+        with self.assertRaises(frappe.ValidationError):
+            bf.execute()
+
+        self.assertGreater(len(seen), 1, "the patch stopped after one row")
+        self.assertTrue(
+            self.commits,
+            "an interrupted backfill did not commit the work it completed")
+
     def test_the_backfill_projects_and_is_rerunnable(self):
         from yob_storefront.patches.v1_0 import backfill_collection_status
 

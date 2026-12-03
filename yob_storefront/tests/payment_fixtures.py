@@ -14,6 +14,47 @@ than the feature.
 import frappe
 from frappe.utils import add_days, today
 
+# =========================================================
+# PUBLISHED PAYMENT RESPONSE KEYS
+# =========================================================
+#
+# The EXACT success-envelope keys of the two public payment endpoints, kept
+# here because `payment_fixtures` imports no test module and so can be the one
+# source of truth for every suite that pins the contract.
+#
+# Verified against two sources that agree:
+#   * OpenAPI 3.17.0 -- the documented 200 examples for
+#     `POST /api/method/yob_storefront.api.payment.process_payment` and
+#     `.../verify_payment`;
+#   * the implementation -- `api/payment._client_response` and
+#     `services/payment_service.process_success_payment`, the only places each
+#     shape is built.
+#
+# `reference_doctype` / `reference_name` are the CANONICAL reference pair,
+# published in Phase 34. `sales_order` is the deprecated alias carrying the same
+# value -- for an invoice-origin request it holds an INVOICE name under a field
+# called `sales_order`, which is why new client code must switch on the pair.
+#
+# FIVE tests across three modules carried copies of these sets and every copy
+# still pinned the pre-Phase-34 keys, so each failed once settlement began
+# publishing the pair. Phase 36A.2 corrects the expectation -- which the
+# published contract already documented -- and de-duplicates it so the copies
+# cannot drift apart again.
+#
+# Callers compare with exact set equality, never a subset: a subset test would
+# let a future field appear unnoticed, which is the opposite of what a
+# published-contract test is for.
+
+PUBLISHED_PROCESS_PAYMENT_KEYS = {
+    "payment_method", "razorpay_key", "order_id", "amount", "currency",
+    "reference_doctype", "reference_name", "sales_order", "payment_request",
+}
+
+PUBLISHED_VERIFY_PAYMENT_KEYS = {
+    "reference_doctype", "reference_name", "sales_order", "payment_request",
+    "payment_id",
+}
+
 ITEM = "YOB-BOLT-M10"
 CUSTOMER = "YOB Demo Buyer"
 

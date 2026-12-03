@@ -28,6 +28,10 @@ from yob_storefront.integrations.gateways.base import (
     UnsupportedProvider,
 )
 from yob_storefront.integrations.gateways.razorpay_gateway import RazorpayGateway
+from yob_storefront.tests.payment_fixtures import (
+    PUBLISHED_PROCESS_PAYMENT_KEYS,
+    PUBLISHED_VERIFY_PAYMENT_KEYS,
+)
 from yob_storefront.tests.test_payment_cutover import CutoverCase
 from yob_storefront.tests.test_payment_lifecycle import _error_code
 
@@ -232,8 +236,6 @@ class AuthorityCase(CutoverCase):
 class ParityCase(CutoverCase):
     """The refactor must be invisible from outside."""
 
-    RAZORPAY_KEYS = {"payment_method", "razorpay_key", "order_id", "amount",
-                     "currency", "sales_order", "payment_request"}
 
     def test_razorpay_process_payment_response_is_unchanged(self):
         """9. The exact published Phase 2B / Angular Phase 13 contract."""
@@ -246,7 +248,7 @@ class ParityCase(CutoverCase):
         self.assertIsNone(_error_code(response), f"unexpected: {response}")
         body = response["data"]
 
-        self.assertEqual(set(body), self.RAZORPAY_KEYS)
+        self.assertEqual(set(body), PUBLISHED_PROCESS_PAYMENT_KEYS)
         self.assertEqual(body["payment_method"], "razorpay")
         self.assertEqual(body["razorpay_key"], "rzp_test_placeholder")
         self.assertEqual(body["amount"], int(round(float(pr.grand_total) * 100)))
@@ -265,8 +267,7 @@ class ParityCase(CutoverCase):
         response = self.verify(order_id, payment_id)
 
         self.assertIsNone(_error_code(response), f"unexpected: {response}")
-        self.assertEqual(set(response["data"]),
-                         {"sales_order", "payment_request", "payment_id"})
+        self.assertEqual(set(response["data"]), PUBLISHED_VERIFY_PAYMENT_KEYS)
 
     def test_pay_later_is_unchanged(self):
         """12. Routed by the absence of a gateway, behaving exactly as before."""
