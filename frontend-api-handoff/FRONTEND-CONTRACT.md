@@ -691,8 +691,12 @@ counts that parent.
 
 **`cms.get_config`** returns `store_name`, `default_currency`,
 `default_price_list`, `company`, `store_domain`, `store_logo`,
-`footer_copyright`, `footer_menu`, `allow_guest_purchase`,
+`store_favicon`, `footer_copyright`, `footer_menu`, `allow_guest_purchase`,
 `default_warehouse`, `allowed_payment_modes`.
+
+> **`store_favicon`** (3.19.0) is a site-relative URL to a verified public file,
+> or `null`. Same publication rule as `store_logo`. Keep your bundled fallback
+> for `null`.
 
 > **`default_terms_page` and `default_privacy_page` were REMOVED in 3.18.0.**
 > They linked Frappe `Web Page` records, were published here, and were consumed

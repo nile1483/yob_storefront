@@ -34,7 +34,7 @@ FROZEN = ("payment_request", "customer", "trigger", "channel", "scheduled_on",
           "attempted_on", "recipient", "subject", "message", "template_source",
           "requested_amount", "collected_amount", "remaining_amount",
           "payable_amount", "currency", "due_date", "policy", "stage_label",
-          "payment_link")
+          "payment_link", "cc", "bcc", "attachment", "attachment_print_format")
 
 #: The only fields a later update may legitimately move: delivery outcome read
 #: back from Frappe's own email machinery.

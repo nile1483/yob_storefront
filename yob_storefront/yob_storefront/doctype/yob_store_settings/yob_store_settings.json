@@ -12,6 +12,7 @@
   "public_base_url",
   "column_break_afqy",
   "store_logo",
+  "store_favicon",
   "store_defaults_section",
   "default_currency",
   "default_price_list",
@@ -25,11 +26,21 @@
   "footer_menu",
   "payments_section",
   "allowed_payment_methods",
+  "payment_link_validity_days",
+  "disable_native_payment_request_email",
   "reminders_section",
   "reminders_enabled",
   "reminder_dispatch_hour",
   "column_break_reminders",
-  "default_reminder_email_template"
+  "default_reminder_email_template",
+  "reminder_cc",
+  "reminder_bcc",
+  "default_custom_message_layout",
+  "reminder_attachment_section",
+  "attach_reference_pdf",
+  "sales_order_print_format",
+  "column_break_attachments",
+  "sales_invoice_print_format"
  ],
  "fields": [
   {
@@ -130,7 +141,7 @@
   {
    "fieldname": "payments_section",
    "fieldtype": "Section Break",
-   "label": "Payments"
+   "label": "Payment Settings"
   },
   {
    "fieldname": "allowed_payment_methods",
@@ -170,13 +181,82 @@
    "fieldtype": "Link",
    "label": "Default Reminder Email Template",
    "options": "Email Template"
+  },
+  {
+   "description": "Browser tab icon for the storefront. ICO, PNG or SVG. Must be a PUBLIC file: a private attachment is refused, because this is published to signed-out visitors.",
+   "fieldname": "store_favicon",
+   "fieldtype": "Attach",
+   "label": "Store Favicon"
+  },
+  {
+   "default": "120",
+   "description": "How long a STAFF-generated payment link stays usable. 1-3650. Does not affect the short-lived storefront cart checkout link, and never extends links that already exist.",
+   "fieldname": "payment_link_validity_days",
+   "fieldtype": "Int",
+   "label": "Payment Link Validity (Days)"
+  },
+  {
+   "description": "Suppress ERPNext's own email when an Inward Customer Payment Request against a Sales Order or Sales Invoice is submitted for this company, by setting its Mute Email. Off by default. YOB reminders are unaffected.",
+   "fieldname": "disable_native_payment_request_email",
+   "fieldtype": "Check",
+   "label": "Disable Native Payment Request Email"
+  },
+  {
+   "description": "Comma-separated addresses copied on every reminder.",
+   "fieldname": "reminder_cc",
+   "fieldtype": "Small Text",
+   "label": "Reminder CC"
+  },
+  {
+   "description": "Comma-separated addresses blind-copied on every reminder. Never revealed to the recipient.",
+   "fieldname": "reminder_bcc",
+   "fieldtype": "Small Text",
+   "label": "Reminder BCC"
+  },
+  {
+   "description": "Branded HTML layout used by Generate Custom HTML Message. It must contain the {{ reminder_message }} placeholder, where the personalised text is inserted.",
+   "fieldname": "default_custom_message_layout",
+   "fieldtype": "Link",
+   "label": "Default Custom Message Layout",
+   "options": "Email Template"
+  },
+  {
+   "fieldname": "reminder_attachment_section",
+   "fieldtype": "Section Break",
+   "label": "Reminder Attachments"
+  },
+  {
+   "description": "Attach the referenced Sales Order or Sales Invoice as a PDF. Off by default. A storefront cart attempt order is never attached.",
+   "fieldname": "attach_reference_pdf",
+   "fieldtype": "Check",
+   "label": "Attach Reference Document to Reminder"
+  },
+  {
+   "depends_on": "attach_reference_pdf",
+   "description": "Blank uses the Sales Order default print format.",
+   "fieldname": "sales_order_print_format",
+   "fieldtype": "Link",
+   "label": "Sales Order Print Format",
+   "options": "Print Format"
+  },
+  {
+   "fieldname": "column_break_attachments",
+   "fieldtype": "Column Break"
+  },
+  {
+   "depends_on": "attach_reference_pdf",
+   "description": "Blank uses the Sales Invoice default print format.",
+   "fieldname": "sales_invoice_print_format",
+   "fieldtype": "Link",
+   "label": "Sales Invoice Print Format",
+   "options": "Print Format"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-03 12:00:00.000000",
+ "modified": "2026-12-04 09:00:00.000000",
  "modified_by": "Administrator",
  "module": "yob_storefront",
  "name": "YOB Store Settings",

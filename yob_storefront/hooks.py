@@ -27,13 +27,20 @@ required_apps = [
 # Desktop Icon + Workspace Sidebar pair in desktop_icon/ and workspace_sidebar/,
 # which Frappe imports from disk on `bench migrate` (frappe.model.sync).
 #
-# The logo lives at public/logo.png, which Frappe serves from /assets/<app>/ --
-# there is no public/images/logo.png. The route is the v16 desk path; /app/*
-# only redirects there.
+# Frappe serves everything under public/ from /assets/<app>/, preserving the
+# path inside it -- so public/images/yob-app-icon.png is
+# /assets/yob_storefront/images/yob-app-icon.png. The wordmark at
+# public/logo.png is still served (and still used elsewhere); it is simply not
+# the launcher tile any more. The route is the v16 desk path; /app/* only
+# redirects there.
 add_to_apps_screen = [
 	{
 		"name": "yob_storefront",
-		"logo": "/assets/yob_storefront/logo.png",
+		# A dedicated SQUARE mark (Phase 37A). The full wordmark logo was
+		# rendered at launcher size and read as an illegible smudge; this is
+		# the same brand mark cropped to a square, source-controlled in the
+		# app rather than uploaded as site data.
+		"logo": "/assets/yob_storefront/images/yob-app-icon.png",
 		"title": "YOB Storefront",
 		# `yob-storefront`, not `yob_storefront`: the desk keys its workspace map
 		# with `frappe.router.slug(name)` (frappe/public/js/frappe/desk.js), and
@@ -234,6 +241,21 @@ HOOK_PROJECT_BEFORE_WRITE = (
 HOOK_REMINDER_SCHEDULE = (
     "yob_storefront.payments.reminder_hooks.refresh_reminder_schedule"
 )
+
+# Phase 37A requirement 9. Seeds `custom_payment_due_date` from the reference
+# document on INSERT only, so it behaves as a default a human may then change
+# or clear, not as a value the system keeps re-asserting.
+HOOK_DEFAULT_PAYMENT_DUE = (
+    "yob_storefront.services.payment_due_service.apply_default_due_date"
+)
+
+# Phase 37A. Sets `mute_email` on applicable Inward Customer Payment Requests
+# while they are still drafts, so ERPNext's own `before_submit` finds it
+# already set and skips its submission email. `validate` rather than
+# `before_submit`: see the module docstring for why the ordering matters.
+HOOK_SUPPRESS_NATIVE_EMAIL = (
+    "yob_storefront.payments.native_email.suppress_native_email"
+)
 HOOK_REMINDER_REFERENCE = (
     "yob_storefront.payments.reminder_hooks.refresh_for_reference"
 )
@@ -270,7 +292,8 @@ doc_events = {
         # `read_only` does not stop `doc.save()` or `frappe.client.set_value`
         # from setting the field, and on the update-after-submit path the
         # document's own write lands after the post-save hooks.
-        "validate": HOOK_PROJECT_BEFORE_WRITE,
+        "validate": [HOOK_PROJECT_BEFORE_WRITE, HOOK_SUPPRESS_NATIVE_EMAIL,
+                     HOOK_DEFAULT_PAYMENT_DUE],
         "before_update_after_submit": HOOK_PROJECT_BEFORE_WRITE,
         # AFTER the write, for the lifecycle events that change the answer
         # without the field having been touched.

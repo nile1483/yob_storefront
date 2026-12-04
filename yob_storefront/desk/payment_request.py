@@ -34,7 +34,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, get_datetime, now_datetime
 
-from yob_storefront.services import collection_service, payment_view
+from yob_storefront.services import collection_service, payment_due_service, payment_view
 from yob_storefront.services.payment_request_service import (
     backend_link_refusal,
     issue_public_credential,
@@ -146,6 +146,13 @@ def get_payment_panel(payment_request=None):
         "mode_of_payment": pr.mode_of_payment,
         "accounting_note": ACCOUNTING_NOTE,
         "reference_accounting_outstanding": _reference_outstanding(pr),
+        # Phase 37A requirement 9. The same calculation the list formatter
+        # mirrors, served from the one authority rather than recomputed here,
+        # so the form and the list can never disagree about whether an
+        # obligation is overdue. None means "no due date" or "nothing to
+        # chase" (settled or cancelled); the panel renders nothing for it.
+        "payment_due_date": pr.get(payment_due_service.F_PAYMENT_DUE),
+        "due_alert": payment_due_service.due_alert(pr),
         "payment_link": link,
         "public_base_url_configured": base_configured,
         "has_token": bool(token),

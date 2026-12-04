@@ -712,10 +712,36 @@ def ensure_custom_fields():
                     "description": "How often to remind, relative to the date below.",
                 },
                 {
+                    # Phase 37A requirement 9. WHEN THE MONEY IS DUE -- an
+                    # ordinary receivable fact, deliberately separate from the
+                    # reminder anchor below. A renewal or expiry date is what a
+                    # reminder POLICY measures from; it is not necessarily the
+                    # date the payment became overdue, and forcing one field to
+                    # be both would misstate one of them.
+                    #
+                    # Seeded on insert from the reference document when that
+                    # yields an unambiguous date, then owned by staff.
+                    "fieldname": "custom_payment_due_date",
+                    "label": "Payment Due Date",
+                    "fieldtype": "Date",
+                    "insert_after": "custom_reminder_policy",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "in_list_view": 1,
+                    "in_standard_filter": 1,
+                    "search_index": 1,
+                    "description": (
+                        "The date this payment is due. Filled automatically "
+                        "from a Sales Invoice due date, or from a Sales Order "
+                        "whose payment schedule gives one unambiguous date. "
+                        "Editable at any time, including after submission."
+                    ),
+                },
+                {
                     "fieldname": "custom_reminder_due_date",
                     "label": "Due / Renewal / Expiry Date",
                     "fieldtype": "Date",
-                    "insert_after": "custom_reminder_policy",
+                    "insert_after": "custom_payment_due_date",
                     "allow_on_submit": 1,
                     "no_copy": 1,
                     "description": (
@@ -826,10 +852,24 @@ def ensure_custom_fields():
                     ),
                 },
                 {
+                    "fieldname": "custom_reminder_plain_message",
+                    "label": "Reminder Message",
+                    "fieldtype": "Small Text",
+                    "insert_after": "custom_reminder_subject",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "A short personalised note in PLAIN TEXT. Use Generate "
+                        "Custom HTML Message to drop it into the branded layout "
+                        "configured in YOB Store Settings; the payment figures "
+                        "in that layout still resolve when the reminder is sent."
+                    ),
+                },
+                {
                     "fieldname": "custom_reminder_message",
                     "label": "Custom HTML Message",
                     "fieldtype": "Text Editor",
-                    "insert_after": "custom_reminder_subject",
+                    "insert_after": "custom_reminder_plain_message",
                     "allow_on_submit": 1,
                     "no_copy": 1,
                     "description": (

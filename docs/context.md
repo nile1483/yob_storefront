@@ -730,6 +730,357 @@ Email only. `channel` exists on the log and the Payment Request so scheduling,
 eligibility and history are already channel-independent when WhatsApp is added.
 No WhatsApp API or Meta integration exists.
 
+## Payment reminder and branding improvements (Phase 37A)
+
+Eight changes: one production defect, one configurable lifetime, two branding
+assets, and four reminder-composition features.
+
+### The defect: saving a submitted Payment Request raised a TypeError
+
+**Root cause, exactly.** `collection_service.is_link_expired()` compared the
+STORED `custom_checkout_expiry` against `now_datetime()` with `<`. A Datetime
+field is a `datetime` when it came from the database, but a **`str`** when it
+came from the Desk form, the REST API or `frappe.client.set_value` -- Frappe
+normalises on write, not on the in-memory document. So any save of a submitted
+request whose expiry had been set in that request's own round trip compared
+`str < datetime` and raised.
+
+```text
+pr.save()  (update after submit)
+  -> collection_status_hooks.set_projection_before_write:55
+    -> collection_service.projected_status:399
+      -> collection_service.derived_status:334
+        -> collection_service.is_link_expired:279   <- TypeError
+```
+
+The projection hook is what made it fatal rather than cosmetic: Phase 36A put
+`derived_status()` on the write path, so a comparison that used to run only on
+a read now runs before every save.
+
+**Fix.** One new accessor, `collection_service.credential_expiry(pr)`, returns
+`get_datetime(...)` -- which accepts both a `datetime` and a string -- or `None`
+for a blank field. `is_link_expired` uses it, and the five remaining inline
+comparisons normalise the same way. Nothing about expiry POLICY changed; only
+the type did.
+
+> **`get_datetime(None)` returns `now_datetime()`, not `None`**
+> (`frappe/utils/data.py:165`). So the accessor MUST check blank first, and the
+> five inline sites must keep their `pr.custom_checkout_expiry and ...` guard.
+> The first version of this fix did not, which made every obligation that has no
+> payment link at all read as `Expired` -- a member of `UNCOLLECTIBLE_STATUSES`,
+> so collection on it would have been refused. Caught by
+> `test_payment_request_panel`, whose draft obligation must read `Unpaid`;
+> `test_phase37a.SubmittedUpdateCase` now pins the blank and empty-string cases
+> directly, because every other test in it issues a credential first and so
+> could never have found this.
+
+### Payment link validity is configurable, and cart links are not affected
+
+```text
+cart checkout attempt   CHECKOUT_TOKEN_TTL   1 hour, FIXED, not configurable
+backend / shared link   public_link_ttl()    Store Settings -> site config -> 120 days
+```
+
+`_rotate_credential` picks by ORIGIN (`is_cart_origin(pr)`), not by caller, so a
+live checkout token keeps its one-hour life whatever an administrator configures.
+A cart token is a credential a buyer is holding right now in a browser; a backend
+link is one a merchant mailed and expects to still work next month. Giving them
+one number would mean either a hostile hour for the merchant or a 120-day live
+checkout token.
+
+Resolution order, so a site can be configured before its settings row exists:
+
+1. `YOB Store Settings > Payment Link Validity (Days)`;
+2. `site_config.yob_public_link_ttl_days` -- the key that was this setting's
+   ONLY control before 37A, kept so an existing deployment does not change
+   behaviour on upgrade;
+3. `PUBLIC_LINK_TTL_DAYS`, raised from 30 to the approved **120**.
+
+> **`get_single_value` returns `0` for an unset Int**, indistinguishable from a
+> deliberate 0 -- so the resolver treats both as "not configured" and falls
+> through. That is safe only because **a stored 0 cannot exist**: `validate`
+> refuses anything outside 1..3650, and on a blank field it BACKFILLS, so the
+> field always holds the number actually in force.
+>
+> The backfill is seeded from `yob_public_link_ttl_days` when that is set and in
+> range, not from the constant. Writing 120 over an existing deployment's 30 the
+> first time somebody saved Store Settings for an unrelated reason is precisely
+> the upgrade surprise level 2 exists to prevent. After that one save the field
+> is authoritative, the site config is no longer consulted, and the effective
+> value is visible and editable in Desk instead of hidden in a JSON file.
+
+Expiry still kills the CREDENTIAL and not the debt (the Phase 36A rule), so a
+longer or shorter validity changes how often a link must be rotated and nothing
+about what is owed.
+
+### ERPNext's own Payment Request email is suppressed
+
+ERPNext sends a payment email from inside `Payment Request.before_submit`,
+guarded by `if not (self.mute_email or self.flags.mute_email)`. For a YOB
+obligation that message is wrong twice over: it carries ERPNext's own hosted
+payment URL rather than `/payment/<token>`, and it arrives beside the YOB
+reminder the merchant actually configured -- two emails, two different links, for
+one debt.
+
+`YOB Store Settings > Disable Native Payment Request Email`
+(`disable_native_payment_request_email`, Check, **off by default**) turns it off.
+`payments/native_email.py::suppress_native_email` is hooked on `validate`, which
+always precedes `before_submit`, and sets the STORED `mute_email = 1` -- the
+field ERPNext itself reads, so staff can see on the document that the native
+mail was muted rather than lost. It is deliberately narrow and **only ever
+sets, never clears**:
+
+| Condition | Why |
+| --- | --- |
+| the setting is on | off by default, so installing the feature changes no site's email |
+| `docstatus == 0` | the mail goes out on the submit that follows, and `mute_email` is not editable afterwards |
+| `mute_email` not already set | a request muted by hand is never un-muted |
+| `payment_request_type == "Inward"` | an outward request is not a customer collection |
+| `party_type == "Customer"` | same |
+| reference is `Sales Order` or `Sales Invoice` | the two YOB commits against |
+| company is the store company | another company's requests are not YOB's business |
+
+Anything outside that keeps ERPNext's behaviour untouched, and an administrator
+who ticks `mute_email` by hand is never overridden in the other direction.
+
+### Reminder composition: four additions
+
+All four are OPTIONAL and leave the Phase 36B default behaviour identical when
+unset.
+
+**Global CC / BCC.** `YOB Store Settings > Reminder CC` / `Reminder BCC`,
+comma- or newline-separated, normalised and validated at save by
+`utils/email_recipients.py` (`split_email_list`, `normalize_email_list`,
+`valid_email_list`). They apply to every reminder, manual and scheduled, and are
+snapshot onto the log row (`cc`, `bcc`) so history records who actually received
+a copy. There is deliberately no per-obligation override: a merchant copying
+their accounts mailbox wants it on everything, and a second precedence chain
+would make "who got this" unanswerable from the log alone.
+
+**Reference document PDF.** `attach_reference_pdf` (**off by default**) plus
+`sales_order_print_format` / `sales_invoice_print_format`.
+`reminder_service.attachment_plan()` decides whether and what to attach and
+always returns a `reason` for a refusal, so the Desk preview can say WHY nothing
+is proposed; `build_attachment()` renders it. The PDF is rendered **before** the
+message is queued, so a render failure is a recorded `Failed` history row rather
+than a half-sent email, and the log stores `attachment` and
+`attachment_print_format`.
+
+Nothing is attached, and the reminder still goes out, when: the reference is not
+a Sales Order or Sales Invoice, it no longer exists, it is **not submitted**, it
+belongs to a **different customer** or a **different company**, or the print
+format was retargeted or deleted since it was chosen (re-checked at send time,
+not only at save). **A storefront cart attempt's Sales Order is never attached**
+-- `is_cart_origin` decides that, the same test the rest of the app uses -- because
+it is a draft snapshot of one payment attempt, not a document a customer should
+receive. The reminder is about money owed, and a missing attachment must not
+stop it.
+
+> **A PDF, or nothing.** `frappe.attach_print` produces a PDF only while
+> `Print Settings.send_print_as_pdf` is on; with it off, the SAME call returns
+> an `.html` attachment (`frappe/utils/print_utils.py:289`).
+>
+> `build_attachment` REFUSES that. It checks `pdf_printing_available()` first,
+> and then checks the produced bytes actually begin `%PDF` and the filename
+> ends `.pdf` -- because the setting can be on while the backend is broken, and
+> only the bytes prove what was made. Either failure raises, `send()` records a
+> `Failed` history row with the reason, and **no email goes out**. A reminder
+> that promises "the invoice attached" must not arrive carrying a file the
+> customer's mail client may not render and no accounts department expects.
+>
+> **The setting is read, never written.** It is site-wide and governs every
+> print and email on the site, so YOB reports on it and refuses; changing it is
+> the administrator's decision. `attachment_plan` carries a `warning` for the
+> Desk preview, so an operator sees the problem BEFORE pressing Send rather
+> than finding a `Failed` row afterwards -- and the plan still says `attach`,
+> deliberately, because planning `attach: False` would send the reminder
+> quietly without the document it promised, which is the silent outcome this
+> exists to prevent.
+
+**Generate Custom HTML Message.** A Desk action on the Payment Request. Staff
+type plain text into `Custom Plain Message` (`custom_reminder_plain_message`,
+Small Text, `allow_on_submit`), press the button, and
+`reminder_service.generate_custom_html()` wraps it into the branded reminder HTML
+and writes it into `Custom HTML Message` -- the existing Phase 36B override, with
+its existing fallback behaviour, so clearing the HTML still falls through to the
+policy wording.
+
+`plain_to_html()` is the conversion: blank-line-separated paragraphs, single
+newlines to `<br>`, **everything escaped**, and `{{` / `}}` escaped to entities
+so a plain message can never become a template expression. The surrounding
+branding comes from `YOB Store Settings > Default Custom Message Layout`
+(`default_custom_message_layout`, an Email Template). It is **required** for
+this button: an unset, missing, empty, or placeholder-less layout **refuses with
+a named message** rather than inventing a layout, because the output is mailed to
+a customer under the merchant's brand and guessing at it is worse than asking.
+The other seven reminder features are unaffected -- the button is the only thing
+that needs it.
+
+**Only `{{ reminder_message }}` is substituted.** Every other placeholder in the
+layout -- `{{ customer_name }}`, `{{ payable_amount }}`, `{{ payment_url }}` --
+is left VERBATIM in the generated HTML, so it still resolves at preview and send
+time against live data. That is the point: a customer who part-pays after the
+HTML was generated must still receive the updated payable amount, and baking the
+numbers in at generation time would email stale money.
+
+Generation is inert -- no mail, no payment link, no schedule change, no counter.
+It returns the HTML and the caller decides whether to store it. Staff get branded
+HTML without writing any.
+
+This is a convenience, not a second template system: the output is ordinary
+`Custom HTML Message` content, editable afterwards, and the resolution order in
+"Template fallback" above is unchanged.
+
+**`resolve_copies()`** reads the settings once per send and is the single source
+of CC/BCC, so the scheduler and the manual send cannot disagree.
+
+### Branding: two separate assets
+
+| Asset | Where | Consumed by |
+| --- | --- | --- |
+| `YOB Store Settings > Store Favicon` | published by `cms.get_config` and `cms.get_public_config` (**OpenAPI 3.19.0**) | the Angular storefront's `<link rel="icon">` |
+| `public/images/yob-app-icon.png` | `hooks.py` app icon | the Frappe Desk Apps Page |
+
+`store_favicon` goes through the same `public_logo_url` rule as `store_logo`: a
+private attachment, or a stored path with no `File` row behind it, publishes as
+`null` rather than leaking a path a visitor cannot read, and
+`validate_store_favicon` refuses a private file at save. It is an `Attach` field,
+**not** `Attach Image`, because `Attach Image` refuses `.ico`.
+
+The Desk app icon is a static asset in the app, not a setting: it identifies
+`yob_storefront` to an administrator and is the same for every merchant, so
+configuring it per site would be configuring the wrong thing.
+
+### Payment Due Date and the derived Due Alert (requirement 9)
+
+A ninth requirement, added after the first eight were built.
+
+```text
+custom_payment_due_date    when the MONEY is due      an ordinary receivable fact
+custom_reminder_due_date   what the POLICY measures   renewal / expiry / contract
+```
+
+**Two fields, deliberately.** They answer different questions. A domain renewal
+reminder is anchored on the expiry date and a subscription's on its renewal
+date; neither is the date an invoice became overdue. One field forced to be
+both would misstate one of them, and the one it would misstate is the
+receivable.
+
+`Payment Due Date` is `Date`, `allow_on_submit`, `in_list_view`,
+`in_standard_filter` and indexed.
+
+#### Resolution is a DEFAULT, seeded once
+
+| Reference | Source |
+| --- | --- |
+| Sales Invoice | its own `due_date` -- ERPNext's canonical field, itself derived from the payment schedule, so reading it keeps one answer rather than two |
+| Sales Order | its `payment_schedule`, **only when the distinct due dates number exactly one**. Rows sharing a date are one deadline split across terms, not an ambiguity |
+| anything else | blank |
+
+**It never invents a date.** Several different instalment dates have no single
+correct answer -- the earliest overstates how overdue the money is, the latest
+understates it -- so the field is left blank for a human. Guessing from a
+transaction date plus an assumed credit period would put a fabricated date in
+front of a customer in a reminder.
+
+**Seeded on INSERT only**, through `apply_default_due_date` on `validate`
+guarded by `doc.is_new()`. If it ran on every save, a staff member who
+deliberately CLEARED the date would find it back after the next one --
+*"never overwrite a manually maintained value"* has to include the value
+**blank**.
+
+> Only a DRAFT save can exercise that guard: Frappe runs
+> `before_update_after_submit`, not `validate`, on a submitted save
+> (`frappe/model/document.py:1663`), so the hook cannot fire on a submitted
+> request at all. Two tests originally written against a submitted request
+> passed with the guard removed, i.e. vacuously; they were rewritten against a
+> draft, which is the ordinary case whenever
+> `Accounts Settings.create_pr_in_draft_status` is on.
+
+`patches/v1_0/backfill_payment_due_date.py` fills BLANK fields on existing
+requests from the same resolver, writes one field with
+`update_modified=False`, never overwrites, and reports what it left blank.
+
+#### The Due Alert is derived, never stored
+
+| Days | State | Colour | Label |
+| --- | --- | --- | --- |
+| future | `not_due` | green | `Not Due` |
+| 0 | `due_today` | orange | `Due Today` |
+| 1-7 | `overdue_recent` | light red | `Overdue N days` |
+| 8-30 | `overdue_medium` | red | `Overdue N days` |
+| 31+ | `overdue_severe` | dark red | `Overdue N days` |
+
+`payment_due_service.due_alert(pr, on_date=None)` computes it from the stored
+date and today's date. **Nothing date-dependent is persisted**: a stored
+"Overdue" would go stale at midnight with no event behind it and would need a
+scheduler to chase, which is exactly why `Expired` was kept out of the stored
+collection projection. A test advances `on_date` across the boundary and
+asserts one unchanged row answers `Not Due`, `Due Today` and `Overdue 1 day` in
+turn, with no job and no re-save.
+
+**Paid and Cancelled show no alert**; a cancelled `docstatus` counts too.
+**`Partially Paid` keeps warning** -- its remainder is a live receivable, and
+hiding it would hide a debt. The decision asks `collection_service`, never the
+stored projection.
+
+Comparisons are **date-only** on both sides through `getdate()`, so a `Date`, a
+`datetime` and a string all compare as calendar dates -- the same class of
+defect as the §3 production `TypeError`, closed on the new field before it
+could happen.
+
+#### In the list: a formatter, not a second indicator
+
+The Due Alert colours the **Payment Due Date column** through
+`listview_settings.formatters`. A row has exactly one indicator and the
+collection status already holds it; taking it again would make the two YOB
+signals fight. The formatter leaves sorting, filtering, the indicator and every
+ERPNext list feature untouched, and `payment_request_list.js` keeps extending
+ERPNext's settings object rather than replacing it.
+
+An **Overdue** one-click filter is offered from the list menu rather than as a
+default `filters` entry, which would silently hide every non-overdue request
+the first time anybody opened the list. It applies four conditions:
+
+```text
+custom_payment_due_date   is set            no due date is not overdue
+custom_payment_due_date   <  today
+custom_collection_status  not in (Paid, Cancelled)
+docstatus                 != 2              a cancelled document is not a receivable
+```
+
+The is-set condition is redundant in SQL -- `NULL < '2026-12-04'` is NULL, never
+true -- but is stated rather than relied upon, so the filter reads the way it
+behaves. `OverdueFilterCase` runs these exact conditions as a QUERY, so the
+three exclusions are proven against the database rather than asserted in prose.
+
+> The thresholds are duplicated in JavaScript because the list cannot call the
+> server per row. `ThresholdParityCase` parses the file and fails if the two
+> ever disagree, so the duplication cannot drift silently.
+
+#### Reminder integration
+
+`reminder_service.schedule_anchor()` states the precedence once, and all six
+former readers of the reminder date now go through it:
+
+1. `custom_reminder_due_date` -- the explicit anchor. If set, it wins outright.
+2. `custom_payment_due_date` -- the fallback, so an ordinary invoice needs no
+   second date typed by hand.
+
+**One-directional, deliberately.** A renewal date is never read as the date
+money became overdue: `due_alert` looks only at `custom_payment_due_date`, so
+a subscription with a renewal date and no payment due date produces no overdue
+warning. Subscription and expiry behaviour is unchanged.
+
+### What this phase deliberately did NOT do
+
+No automatic Payment Entry, Journal Entry, GL posting or Sales Order submission;
+no change to accounting outstanding amounts; no second payment-obligation
+DocType. Payment Request stays canonical and YOB Payment Records stay the
+collection evidence. The queued-reminder limitation recorded under Phase 36B is
+unchanged -- CC, BCC and an attachment are all decided at QUEUE time with the
+message, so they share exactly that window.
+
 ## Merchant legal pages: one mechanism (Phase 36C)
 
 `YOB Store Settings.default_terms_page` and `default_privacy_page` were removed,

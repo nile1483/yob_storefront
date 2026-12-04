@@ -10,6 +10,44 @@ Where nothing changed, nothing is listed.
 
 ---
 
+## 0. Store favicon (OpenAPI 3.19.0)
+
+**Additive.** One new branding field on both config endpoints. Nothing existing
+changed.
+
+### `store_favicon` on `cms.get_config` and `cms.get_public_config`
+
+```json
+{
+  "store_name": "...",
+  "store_logo": "/files/logo.svg",
+  "store_favicon": "/files/favicon.ico",
+  "footer_copyright": "...",
+  "footer_menu": "footer"
+}
+```
+
+A site-relative URL to a **verified public** file, or `null`. It goes through
+the same `public_logo_url` rule as `store_logo`, so a private attachment -- or
+a stored path with no `File` row behind it -- publishes as `null` rather than
+leaking a path a visitor cannot read.
+
+Formats: `.ico`, `.png` and `.svg`. The field is `Attach`, not `Attach Image`,
+because `Attach Image` refuses `.ico`.
+
+**FRONTEND ACTION**
+
+1. Add `store_favicon: string | null` to the `StoreConfig` type and to the
+   fixtures/mirrors that mirror it.
+2. Set the document's favicon link from it on both the public and the
+   authenticated shell, and **keep the existing bundled fallback** when it is
+   `null` -- an unconfigured merchant must not end up with no icon at all.
+
+Nothing else in the response changed, and no endpoint, parameter, status code
+or error code moved.
+
+---
+
 ## 0. Retired legal-page configuration (OpenAPI 3.18.0)
 
 **BREAKING for a client that reads either removed field**, though in practice

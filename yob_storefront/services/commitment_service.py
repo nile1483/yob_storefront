@@ -46,7 +46,7 @@ obligation is durable before an external side effect can reference it.
 
 import frappe
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime, now_datetime
 
 from yob_storefront.api.response import (
     CART_NOT_FOUND,
@@ -212,7 +212,7 @@ def _revalidate_token(pr, token):
             status_code=HTTP_UNPROCESSABLE,
         )
 
-    if pr.custom_checkout_expiry and pr.custom_checkout_expiry < now_datetime():
+    if pr.custom_checkout_expiry and get_datetime(pr.custom_checkout_expiry) < now_datetime():
         return error_response(
             PAYMENT_REFERENCE_INVALID,
             "This payment link has expired.",

@@ -14,6 +14,7 @@ obligation itself.
 
 import frappe
 from frappe import _
+from frappe.utils import cint
 
 from yob_storefront.services import collection_service as cs
 from yob_storefront.services import reminder_service as rs
@@ -163,9 +164,21 @@ def preview_reminder(payment_request=None):
     except rs.Skip as skip:
         blocked = str(skip.reason)
 
+    plan = composed.get("attachment") or {}
+
     return {
         "payment_request": pr.name,
         "recipient": composed["recipient"],
+        "cc": composed.get("cc") or [],
+        "bcc": composed.get("bcc") or [],
+        "attachment": ({"doctype": plan.get("doctype"), "name": plan.get("name"),
+                        "print_format": plan.get("print_format")}
+                       if plan.get("attach") else None),
+        "attachment_note": plan.get("reason"),
+        # Phase 37A. Present when the attachment is planned but the site cannot
+        # produce a PDF, so an operator sees it BEFORE pressing Send rather
+        # than finding a Failed row afterwards.
+        "attachment_warning": plan.get("warning"),
         "subject": composed["subject"],
         "message": composed["body"],
         "template_source": composed["template_source"],
@@ -263,6 +276,42 @@ def set_reminder_state(payment_request=None, action=None, pause_until=None):
     rs.refresh_schedule(pr)
 
     return get_reminder_panel(pr.name)
+
+
+@frappe.whitelist()
+def generate_custom_html(payment_request=None, overwrite=None):
+    """Build the branded HTML from the personalised note (Phase 37A).
+
+    Inert by contract: it sends nothing, mints no payment link, touches no
+    counter and does not move the schedule. It writes exactly one field, and
+    only after the caller has confirmed any overwrite.
+
+    `overwrite` must be truthy to replace a non-empty Custom HTML Message. The
+    Desk button asks first; this check is what makes the refusal real for any
+    other caller, rather than a courtesy the UI could skip.
+    """
+
+    pr = _load(payment_request)
+    _assert_may_manage(pr)
+
+    result = rs.generate_custom_html(pr)
+
+    if result["replaces_existing"] and not cint(overwrite):
+        return {"status": "confirm_required",
+                "layout": result["layout"],
+                "message": _("This request already has a Custom HTML Message. "
+                             "Generating will replace it.")}
+
+    # `db_set` rather than `save()`: the field is `allow_on_submit`, and a full
+    # save of an issued Payment Request is the mutation the payment phases
+    # exist to prevent.
+    pr.db_set(rs.F_MESSAGE, result["html"], update_modified=False)
+    frappe.clear_document_cache("Payment Request", pr.name)
+
+    return {"status": "generated", "layout": result["layout"],
+            "subject_untouched": True,
+            "message": _("Custom HTML Message generated from {0}.").format(
+                result["layout"])}
 
 
 @frappe.whitelist()

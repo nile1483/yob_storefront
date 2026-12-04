@@ -51,6 +51,7 @@ from frappe.utils import (
 )
 
 from yob_storefront.services import collection_service as cs
+from yob_storefront.utils.email_recipients import valid_email_list
 
 POLICY = "YOB Payment Reminder Policy"
 LOG = "YOB Payment Reminder Log"
@@ -66,6 +67,10 @@ COMPLETED = "Completed"
 F_ENABLED = "custom_reminders_enabled"
 F_POLICY = "custom_reminder_policy"
 F_DUE = "custom_reminder_due_date"
+
+#: Phase 37A requirement 9. The ordinary-receivable due date, used as the
+#: reminder anchor only when no explicit reminder date is set.
+F_PAYMENT_DUE = "custom_payment_due_date"
 F_STOP_AFTER = "custom_reminder_stop_after"
 F_PAUSE_UNTIL = "custom_reminder_pause_until"
 F_STATUS = "custom_reminder_status"
@@ -74,6 +79,9 @@ F_RECIPIENT = "custom_reminder_recipient"
 F_TEMPLATE = "custom_reminder_email_template"
 F_SUBJECT = "custom_reminder_subject"
 F_MESSAGE = "custom_reminder_message"
+#: Phase 37A. The personalised plain-text note staff type; the branded layout
+#: is generated from it into `F_MESSAGE`.
+F_PLAIN_MESSAGE = "custom_reminder_plain_message"
 F_LAST_SENT = "custom_reminder_last_sent"
 F_NEXT_ON = "custom_reminder_next_on"
 F_COUNT = "custom_reminder_count"
@@ -83,6 +91,11 @@ CUSTOMER_TEMPLATE = "custom_yob_reminder_email_template"
 
 #: Minimum gap between two MANUAL sends, so a double-click cannot send twice.
 MANUAL_COOLDOWN_SECONDS = 60
+
+#: The one placeholder a Default Custom Message Layout must contain. Documented
+#: and fixed: the layout is merchant-authored, so the contract between it and
+#: the generator has to be a single named token rather than a convention.
+MESSAGE_PLACEHOLDER = "reminder_message"
 
 
 def _pr(payment_request):
@@ -225,10 +238,32 @@ def refresh_reminder_status(pr) -> str:
 # SCHEDULING
 # =========================================================
 
+def schedule_anchor(pr):
+    """The date the reminder schedule measures from, or None.
+
+    PRECEDENCE, stated once so every caller agrees:
+
+    1. `custom_reminder_due_date` -- the EXPLICIT reminder anchor. A renewal,
+       an expiry, a contract date. If staff set it, it wins outright.
+    2. `custom_payment_due_date` -- the ordinary receivable due date, used as
+       the fallback so a plain invoice needs no second date typed by hand.
+
+    Added in Phase 37A requirement 9. Before it, an obligation with a payment
+    due date but no reminder date had no schedule at all, which meant staff had
+    to type the same date twice to get reminders on a normal invoice.
+
+    The fallback deliberately does NOT work the other way round: a renewal date
+    must never be taken as the date money became overdue, because the two are
+    different facts and only one of them is a receivable.
+    """
+
+    return pr.get(F_DUE) or pr.get(F_PAYMENT_DUE)
+
+
 def day_offset(pr, on_date=None) -> int | None:
     """Days from the obligation's due date to `on_date`. Negative is before."""
 
-    due = pr.get(F_DUE)
+    due = schedule_anchor(pr)
 
     if not due:
         return None
@@ -262,7 +297,7 @@ def next_due_date(pr, base=None):
 
     pr = _pr(pr)
     policy = _policy(pr)
-    due = pr.get(F_DUE)
+    due = schedule_anchor(pr)
 
     if not policy or not due:
         return None
@@ -406,8 +441,9 @@ def assert_sendable(pr, *, manual=False) -> dict:
     if state == COMPLETED:
         raise Skip(_("The obligation is complete."))
 
-    if not pr.get(F_DUE):
-        raise Skip(_("No Due / Renewal / Expiry Date is set, so no schedule applies."))
+    if not schedule_anchor(pr):
+        raise Skip(_("No Payment Due Date and no Due / Renewal / Expiry Date is "
+                     "set, so no schedule applies."))
 
     if not _policy(pr):
         raise Skip(_("No usable reminder policy is selected."))
@@ -668,7 +704,7 @@ def build_context(pr, summary=None, payment_url=None) -> dict:
 
     currency = pr.currency
     offset = day_offset(pr)
-    due = pr.get(F_DUE)
+    due = schedule_anchor(pr)
 
     def money(value):
         # `fmt_money`, not `frappe.format_value`: the latter routes a Currency
@@ -766,6 +802,22 @@ def render(raw: str, context: dict) -> str:
 # RECIPIENT AND LINK
 # =========================================================
 
+def resolve_copies() -> dict:
+    """The global CC and BCC lists, as addresses (Phase 37A).
+
+    Read at SEND time from Store Settings, not stored on the obligation, so
+    changing them affects future reminders only -- and the history keeps what
+    was actually used, so editing the setting never rewrites the past.
+    """
+
+    store = settings()
+
+    return {
+        "cc": valid_email_list(store.get("reminder_cc")),
+        "bcc": valid_email_list(store.get("reminder_bcc")),
+    }
+
+
 def resolve_recipient(pr) -> str | None:
     """The address a reminder goes to: the override, else the Customer's email."""
 
@@ -839,6 +891,276 @@ def resolve_payment_url(pr, *, create=False) -> tuple[str | None, str]:
 
 
 # =========================================================
+# GENERATE CUSTOM HTML MESSAGE (Phase 37A)
+# =========================================================
+
+def plain_to_html(text: str) -> str:
+    """A typed note as safe HTML: escaped, with line breaks preserved.
+
+    TWO distinct protections, and both matter:
+
+    * `escape_html` stops the note becoming MARKUP. Staff type plain text; a
+      stray `<` must render as a `<`, and a pasted `<script>` must never
+      execute in a customer's mail client.
+    * `{`/`}` are then neutralised, because the escaped note is inserted into a
+      layout that is rendered by Jinja AFTERWARDS. Without this, a note
+      containing `{{ 7*7 }}` -- or something far less innocent -- would be
+      evaluated as a template expression at send time. Escaping HTML alone
+      does not prevent that, because Jinja does not care about HTML entities.
+
+    Blank lines become paragraph breaks and single newlines become `<br>`, so
+    a note typed as prose arrives looking like prose.
+    """
+
+    escaped = frappe.utils.escape_html(text or "")
+
+    # Jinja delimiters, defanged. HTML entities render as the original
+    # character in a mail client but are inert to the template engine.
+    escaped = escaped.replace("{", "&#123;").replace("}", "&#125;")
+
+    paragraphs = [block.strip() for block in escaped.split("\n\n") if block.strip()]
+
+    return "".join(
+        "<p>{0}</p>".format(block.replace("\n", "<br>")) for block in paragraphs)
+
+
+def generate_custom_html(pr) -> dict:
+    """Insert the personalised note into the merchant's branded layout.
+
+    WHAT IS AND IS NOT SUBSTITUTED
+    ------------------------------
+    ONLY `{{ reminder_message }}`. Every other placeholder in the layout --
+    `{{ customer_name }}`, `{{ payable_amount }}`, `{{ payment_url }}` and the
+    rest -- is left verbatim in the generated HTML, so it still resolves at
+    PREVIEW and SEND time against live data.
+
+    That distinction is the whole point: a customer who part-pays after the
+    HTML was generated must still receive the updated payable amount. Baking
+    the numbers in at generation time would email stale money.
+
+    Generation is inert: no mail, no payment link, no schedule change, no
+    counter. It returns the HTML and the caller decides whether to store it.
+    """
+
+    pr = _pr(pr)
+    layout_name = settings().get("default_custom_message_layout")
+
+    if not layout_name:
+        frappe.throw(
+            _("No Default Custom Message Layout is configured. Set one in YOB "
+              "Store Settings before generating a message."),
+            title=_("Layout Not Configured"))
+
+    if not frappe.db.exists("Email Template", layout_name):
+        frappe.throw(
+            _("The configured layout {0} no longer exists.").format(layout_name),
+            title=_("Layout Not Configured"))
+
+    template = frappe.get_cached_doc("Email Template", layout_name)
+    body = (template.response_html if template.use_html else template.response) or ""
+
+    if not body.strip():
+        frappe.throw(
+            _("The layout {0} is empty.").format(layout_name),
+            title=_("Layout Not Configured"))
+
+    token = "{{ %s }}" % MESSAGE_PLACEHOLDER
+
+    # Accept the documented spelling and the unspaced one; operators type both.
+    present = token in body or ("{{%s}}" % MESSAGE_PLACEHOLDER) in body
+
+    if not present:
+        frappe.throw(
+            _("The layout {0} does not contain the {1} placeholder, so there is "
+              "nowhere to put the message.").format(layout_name, token),
+            title=_("Layout Missing Placeholder"))
+
+    note = (pr.get(F_PLAIN_MESSAGE) or "").strip()
+
+    if not note:
+        frappe.throw(
+            _("Enter a Reminder Message first."),
+            title=_("Nothing To Generate"))
+
+    rendered_note = plain_to_html(note)
+
+    html = body.replace(token, rendered_note)
+    html = html.replace("{{%s}}" % MESSAGE_PLACEHOLDER, rendered_note)
+
+    return {"html": html, "layout": layout_name,
+            "placeholder": token,
+            # What the caller should warn about before overwriting.
+            "replaces_existing": bool((pr.get(F_MESSAGE) or "").strip())}
+
+
+# =========================================================
+# REFERENCE DOCUMENT ATTACHMENT (Phase 37A)
+# =========================================================
+
+def attachment_plan(pr) -> dict:
+    """Should this reminder carry the reference document as a PDF, and which?
+
+    Returns ``{"attach": bool, "doctype", "name", "print_format", "reason"}``.
+    `reason` always explains a `False`, because the preview has to be able to
+    tell an operator WHY no attachment is proposed.
+
+    Deliberately conservative. A storefront cart attempt's Sales Order is a
+    DRAFT snapshot of one payment attempt, not a document a customer should
+    receive, so it is never attached -- `is_cart_origin` decides that, the same
+    test the rest of the app uses.
+    """
+
+    pr = _pr(pr)
+    store = settings()
+
+    if not store.get("attach_reference_pdf"):
+        return {"attach": False, "reason": _("Attachments are switched off.")}
+
+    doctype = pr.reference_doctype
+    name = pr.reference_name
+
+    if doctype not in ("Sales Order", "Sales Invoice"):
+        return {"attach": False,
+                "reason": _("Only a Sales Order or Sales Invoice can be attached.")}
+
+    if not name or not frappe.db.exists(doctype, name):
+        return {"attach": False,
+                "reason": _("{0} {1} no longer exists.").format(doctype, name)}
+
+    if cs.is_cart_origin(pr):
+        return {"attach": False,
+                "reason": _("A storefront attempt order is not sent to customers.")}
+
+    ref = frappe.db.get_value(doctype, name, ["docstatus", "customer", "company"],
+                              as_dict=True)
+
+    if ref.docstatus != 1:
+        return {"attach": False,
+                "reason": _("{0} {1} is not submitted.").format(doctype, name)}
+
+    # The attachment must be the customer's OWN document. A reference pointing
+    # at another party would mail one customer another's order.
+    if pr.party_type == "Customer" and ref.customer != pr.party:
+        return {"attach": False,
+                "reason": _("{0} {1} belongs to a different customer.").format(
+                    doctype, name)}
+
+    if pr.company and ref.company != pr.company:
+        return {"attach": False,
+                "reason": _("{0} {1} belongs to a different company.").format(
+                    doctype, name)}
+
+    field = ("sales_order_print_format" if doctype == "Sales Order"
+             else "sales_invoice_print_format")
+    print_format = store.get(field) or None
+
+    # Re-checked at send time, not only at save: a print format can be
+    # retargeted or deleted after it was chosen.
+    if print_format:
+        belongs = frappe.db.get_value("Print Format", print_format, "doc_type")
+
+        if belongs != doctype:
+            print_format = None
+
+    # The plan still ATTACHES when PDF printing is off, and `build_attachment`
+    # then refuses. Planning `attach: False` instead would send the reminder
+    # quietly without the document it promised, which is the silent outcome
+    # this is meant to avoid -- so the warning rides along for the preview and
+    # the send fails loudly.
+    warning = None
+
+    if not pdf_printing_available():
+        warning = _("PDF printing is switched off (Print Settings > Send Print "
+                    "as PDF). Sending will FAIL rather than attach HTML.")
+
+    return {"attach": True, "doctype": doctype, "name": name,
+            "print_format": print_format,
+            "warning": warning,
+            "reason": None}
+
+
+def pdf_printing_available() -> bool:
+    """Will Frappe's print machinery actually produce a PDF?
+
+    `Print Settings.send_print_as_pdf` is the switch. With it OFF,
+    `frappe.attach_print` quietly returns an `.html` attachment instead
+    (`frappe/utils/print_utils.py`, the `else: ext = ".html"` branch) -- the
+    same call, a different file type.
+
+    Read, never written. A merchant's print configuration is a site-wide
+    setting that affects every print and email in the system, so this code
+    reports on it and refuses; it does not change it.
+
+    A FAILURE TO READ IT IS NOT AN ANSWER OF "OFF". This deliberately does not
+    catch, for two reasons. An unexpected fault reported as a business outcome
+    is exactly what `test_response_contract` forbids in a scanned service. And
+    the message would be a MISDIAGNOSIS: a database error announced as "PDF
+    printing is switched off" sends an operator to toggle a setting that was
+    never the problem.
+
+    Both callers already handle it honestly. `build_attachment` runs inside
+    `send()`'s handler, which logs the traceback and records a `Failed` row
+    carrying the real reason; `attachment_plan` runs under the Desk preview's
+    API boundary, where an unexpected fault becomes a generic 500 with a
+    correlation identifier. Either way the operator sees the actual error and
+    no customer is emailed an HTML file.
+    """
+
+    return bool(frappe.db.get_single_value("Print Settings",
+                                           "send_print_as_pdf"))
+
+
+def build_attachment(plan) -> dict:
+    """Render the planned PDF. Raises on failure -- never sends a silent half.
+
+    Frappe's own print machinery, so the output is exactly what Print would
+    produce for that document and format; no second renderer.
+
+    IT MUST BE A PDF, AND THIS CHECKS. `attach_print` silently degrades to HTML
+    when `send_print_as_pdf` is off, so a reminder promising "the invoice
+    attached" would carry a file the customer's mail client may not render and
+    that no accounts department expects. Raising here turns that into a
+    recorded `Failed` attempt with the reason -- the caller in `send()` catches
+    it, writes the history row and sends NOTHING -- which is the one honest
+    outcome: the operator is told, and the customer is not emailed something
+    wrong.
+    """
+
+    if not pdf_printing_available():
+        raise ValueError(
+            _("PDF printing is switched off for this site "
+              "(Print Settings > Send Print as PDF), so the {0} could only be "
+              "attached as HTML. Nothing was sent. Enable that setting, or "
+              "switch off Attach Reference Document to Reminder.")
+            .format(plan["doctype"]))
+
+    pdf = frappe.attach_print(
+        plan["doctype"], plan["name"],
+        print_format=plan["print_format"],
+        doc=None,
+    )
+
+    if not pdf or not pdf.get("fcontent"):
+        raise ValueError(f"empty PDF for {plan['doctype']} {plan['name']}")
+
+    # Belt and braces: the setting can be on while the PDF backend is broken or
+    # returns something that is not a PDF. Judged on the bytes and the name,
+    # because only the bytes prove what was actually produced.
+    content = pdf.get("fcontent")
+    fname = (pdf.get("fname") or "").lower()
+
+    is_pdf_bytes = isinstance(content, bytes) and content[:4] == b"%PDF"
+
+    if not is_pdf_bytes or not fname.endswith(".pdf"):
+        raise ValueError(
+            _("The {0} print did not produce a PDF file, so nothing was sent. "
+              "Check the site's PDF backend and the selected Print Format.")
+            .format(plan["doctype"]))
+
+    return pdf
+
+
+# =========================================================
 # COMPOSE
 # =========================================================
 
@@ -857,9 +1179,15 @@ def compose(pr, *, create_link=False, summary=None) -> dict:
     context = build_context(pr, summary, url)
     stage = stage_for(pr)
 
+    copies = resolve_copies()
+    plan = attachment_plan(pr)
+
     return {
         "payment_request": pr.name,
         "recipient": resolve_recipient(pr),
+        "cc": copies["cc"],
+        "bcc": copies["bcc"],
+        "attachment": plan,
         "subject": render(chosen["subject"], context),
         "body": render(chosen["body"], context),
         "template_source": chosen["source"],
@@ -870,7 +1198,7 @@ def compose(pr, *, create_link=False, summary=None) -> dict:
         "summary": summary,
         "stage_label": (stage.stage_label or f"Row {stage.idx}") if stage else None,
         "policy": pr.get(F_POLICY),
-        "due_date": pr.get(F_DUE),
+        "due_date": schedule_anchor(pr),
         "context": context,
     }
 
@@ -900,12 +1228,21 @@ def _log(pr, *, status, trigger, scheduled_on, composed=None, reason=None,
     doc.payment_link = (composed or {}).get("payment_url")
     doc.policy = (composed or {}).get("policy") or pr.get(F_POLICY)
     doc.stage_label = (composed or {}).get("stage_label")
-    doc.due_date = (composed or {}).get("due_date") or pr.get(F_DUE)
+    doc.due_date = (composed or {}).get("due_date") or schedule_anchor(pr)
     doc.currency = pr.currency
     doc.requested_amount = summary.get("requested_amount")
     doc.collected_amount = summary.get("collected_amount")
     doc.remaining_amount = summary.get("remaining_amount")
     doc.payable_amount = summary.get("payable_now")
+    doc.cc = ", ".join((composed or {}).get("cc") or [])
+    doc.bcc = ", ".join((composed or {}).get("bcc") or [])
+
+    plan = (composed or {}).get("attachment") or {}
+
+    if plan.get("attach"):
+        doc.attachment = f"{plan['doctype']} {plan['name']}"
+        doc.attachment_print_format = plan.get("print_format")
+
     doc.failure_reason = reason
     doc.email_queue = email_queue
     doc.insert(ignore_permissions=True)
@@ -997,11 +1334,41 @@ def send(pr, *, trigger="Automatic", scheduled_on=None):
         refresh_schedule(pr)
         return log
 
+    # The PDF is rendered BEFORE the mail is queued, so a print failure
+    # becomes a recorded `Failed` attempt instead of a reminder that silently
+    # arrives without the document it promised.
+    attachments = None
+    plan = composed.get("attachment") or {}
+
+    # RECORD-AND-FALL-THROUGH, not `return` from inside the handler: the shared
+    # `test_response_contract` guard requires a generic `except Exception` to
+    # answer through the standard path rather than return its own result, and
+    # the compose and sendmail handlers above and below use the same shape.
+    if plan.get("attach"):
+        try:
+            attachments = [build_attachment(plan)]
+        except Exception as exc:
+            frappe.log_error(frappe.get_traceback(),
+                             "YOB Payment Reminder Attachment")
+            failure = _(
+                "The {0} PDF could not be generated, so nothing was sent: {1}"
+            ).format(plan.get("doctype"), str(exc)[:200])
+
+    # Before the mail, deliberately: a promised attachment that cannot be
+    # rendered must stop the reminder, not arrive without it.
+    if failure is not None:
+        return _fail(pr, trigger, scheduled_on, composed, failure)
+
     queue = None
 
     try:
         queue = frappe.sendmail(
             recipients=[composed["recipient"]],
+            cc=composed.get("cc") or None,
+            # BCC is passed to Frappe's mailer, which addresses those copies
+            # separately -- it never appears in the headers the recipient sees.
+            bcc=composed.get("bcc") or None,
+            attachments=attachments,
             subject=composed["subject"],
             message=composed["body"],
             # The template is the whole email. `raw_html` keeps Frappe from

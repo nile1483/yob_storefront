@@ -30,7 +30,7 @@ never mark a Payment Request paid.
 
 import frappe
 from frappe import _
-from frappe.utils import flt, now_datetime
+from frappe.utils import flt, get_datetime, now_datetime
 
 RECORD = "YOB Payment Record"
 
@@ -273,8 +273,47 @@ def has_live_provider_attempt(pr) -> bool:
     return bool(pr.get("custom_razorpay_order_id")) and not pr.get("custom_razorpay_payment_id")
 
 
+def credential_expiry(pr):
+    """The checkout credential's expiry as a `datetime`, or None.
+
+    NORMALISED ON PURPOSE. A Datetime field is a `datetime` when Frappe loads
+    the document from the database, but a **string** when the value arrives
+    from the Desk form, `frappe.client.set_value` or the REST API -- the
+    document carries exactly what the client sent until it is saved.
+
+    Comparing those directly raised
+
+        TypeError: '<' not supported between instances of 'str' and
+                   'datetime.datetime'
+
+    on every update-after-submit of a Payment Request that had a payment link,
+    because the projection hook runs `derived_status()` -> `is_link_expired()`
+    against the in-memory document. Changing `Stop Reminders After` on a
+    submitted request was enough to hit it.
+
+    `get_datetime` accepts both forms, so a caller can compare safely without
+    knowing where its document came from.
+
+    BLANK IS CHECKED FIRST, AND MUST BE. `frappe.utils.get_datetime(None)`
+    returns **`now_datetime()`**, not None (`frappe/utils/data.py:165`). Handing
+    it an unset expiry therefore answers "expires right now", which made every
+    obligation that has no payment link at all read as `Expired` -- and
+    `Expired` is a member of `UNCOLLECTIBLE_STATUSES`, so collection would have
+    been refused on it. Caught by
+    `test_payment_request_panel.PaymentPanelCase`, which asserts a draft
+    obligation reads `Unpaid`.
+    """
+
+    stored = pr.get("custom_checkout_expiry")
+
+    if not stored:
+        return None
+
+    return get_datetime(stored)
+
+
 def is_link_expired(pr) -> bool:
-    expiry = pr.get("custom_checkout_expiry")
+    expiry = credential_expiry(pr)
 
     return bool(expiry) and expiry < now_datetime()
 

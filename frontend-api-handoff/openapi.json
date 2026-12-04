@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "YOB Storefront & Auth API \u2014 frontend contract",
-  "version": "3.18.0",
+  "version": "3.19.0",
   "description": "Frappe RPC API. Every response is wrapped by Frappe in an outer `message` object; inside is the YOB envelope (`data` plus optional `notice`/`meta` on success, `errors[]` on failure). There is no `success` boolean: branch on HTTP status, then `errors[0].code`.\n\nAuthenticated storefront endpoints need the HttpOnly `sid` cookie and, for non-GET, `X-Frappe-CSRF-Token`.\n\nThe three payment endpoints are PUBLIC. `/payment/<token>` requires NO storefront session: `get_checkout_data` and `process_payment` are authorized by the checkout token, and `verify_payment` by Razorpay's HMAC signature. Do not place them behind a session guard.\n\nSee FRONTEND-CONTRACT.md for prose that this document cannot fully express."
  },
  "servers": [
@@ -4770,6 +4770,7 @@
            "footer_menu": "footer",
            "store_domain": "storefront.example",
            "store_logo": null,
+           "store_favicon": null,
            "store_name": "Example Store"
           },
           "notice": "Store config loaded"
@@ -4789,7 +4790,7 @@
       }
      }
     },
-    "description": "**AUTHENTICATED STOREFRONT**\n\n**Phase 35A additive fields, both optional and both `null` on an unconfigured site:**\n\n* `footer_copyright` -- the merchant's footer line, returned EXACTLY as typed. A `{year}` token is left literal and is the storefront's to resolve; the server never formats a date into it.\n* `footer_menu` -- the `menu_key` of a second, independent `YOB Storefront Menu` to render in the footer. Pass it straight to `cms.get_menu`; there is no footer-specific menu endpoint. A blank value means no footer menu, and a disabled or deleted menu answers `menu_not_found` there, which the storefront renders as no footer menu.\n\n`store_logo` is unchanged and pre-dates this phase: a site-relative path such as `/files/logo.png`, or `null` when the merchant has set none, in which case the storefront keeps its own default.",
+    "description": "**AUTHENTICATED STOREFRONT**\n\n**Phase 35A additive fields, both optional and both `null` on an unconfigured site:**\n\n* `footer_copyright` -- the merchant's footer line, returned EXACTLY as typed. A `{year}` token is left literal and is the storefront's to resolve; the server never formats a date into it.\n* `footer_menu` -- the `menu_key` of a second, independent `YOB Storefront Menu` to render in the footer. Pass it straight to `cms.get_menu`; there is no footer-specific menu endpoint. A blank value means no footer menu, and a disabled or deleted menu answers `menu_not_found` there, which the storefront renders as no footer menu.\n\n`store_logo` is unchanged and pre-dates this phase: a site-relative path such as `/files/logo.png`, or `null` when the merchant has set none, in which case the storefront keeps its own default.\n\n**Phase 37A additive field (OpenAPI 3.19.0):**\n\n* `store_favicon` -- the browser-tab icon for the storefront, as a site-relative path such as `/files/favicon.ico`, or `null`. It goes through the same public-file verification as `store_logo`, so a private attachment or a path with no `File` row behind it publishes as `null` rather than leaking a path a visitor cannot read. `.ico`, `.png` and `.svg`. Keep the bundled fallback icon for `null`; an unconfigured merchant must not end up with no icon at all.",
     "parameters": []
    }
   },
@@ -6044,7 +6045,7 @@
     "security": [
      {}
     ],
-    "description": "**PUBLIC (GUEST)**\n\nMerchant branding for the SIGNED-OUT storefront shell -- the frame around `cms.get_public_page`, and the sign-in screen.\n\nThis is NOT a public `cms.get_config`. That endpoint keeps its storefront application gate and is unchanged: it carries the company, warehouse, currency, price list and payment configuration, none of which belongs to an anonymous visitor. This is a separate, strictly smaller projection built field by field, so a field added to `YOB Store Settings` later cannot appear here by accident.\n\nExactly four keys, always present, each `null` when unconfigured:\n\n* `store_name`\n* `store_logo` -- a site-relative path such as `/files/logo.png`. A private File is refused at save, so it can never be published here\n* `footer_copyright` -- returned exactly as typed; a `{year}` token is left literal for the client to resolve\n* `footer_menu` -- a `menu_key`, NOT a menu tree. Resolve it through `cms.get_public_menu`",
+    "description": "**PUBLIC (GUEST)**\n\nMerchant branding for the SIGNED-OUT storefront shell -- the frame around `cms.get_public_page`, and the sign-in screen.\n\nThis is NOT a public `cms.get_config`. That endpoint keeps its storefront application gate and is unchanged: it carries the company, warehouse, currency, price list and payment configuration, none of which belongs to an anonymous visitor. This is a separate, strictly smaller projection built field by field, so a field added to `YOB Store Settings` later cannot appear here by accident.\n\nExactly five keys, always present, each `null` when unconfigured:\n\n* `store_name`\n* `store_logo` -- a site-relative path such as `/files/logo.png`. A private File is refused at save, so it can never be published here\n* `store_favicon` (**3.19.0**) -- the browser-tab icon, same publication rule as `store_logo`: a site-relative path, or `null` when unset OR when the stored file is private/unverified. `.ico`, `.png` or `.svg`. Keep your bundled fallback for `null`\n* `footer_copyright` -- returned exactly as typed; a `{year}` token is left literal for the client to resolve\n* `footer_menu` -- a `menu_key`, NOT a menu tree. Resolve it through `cms.get_public_menu`",
     "responses": {
      "200": {
       "description": "Success envelope.",
@@ -6059,6 +6060,7 @@
            "footer_copyright": "\u00a9 {year} Example Trading Co. All rights reserved.",
            "footer_menu": "footer",
            "store_logo": "/files/logo.png",
+           "store_favicon": "/files/favicon.ico",
            "store_name": "Example Store"
           },
           "notice": "Public store config loaded"

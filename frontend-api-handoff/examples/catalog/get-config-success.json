@@ -11,6 +11,7 @@
    "footer_menu": null,
    "store_domain": "storefront.example",
    "store_logo": null,
+   "store_favicon": null,
    "store_name": "Example Store"
   },
   "notice": "Store config loaded"

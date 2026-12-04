@@ -133,6 +133,18 @@ function draw(frm, $wrapper, panel) {
 		],
 	];
 
+	// Phase 37A requirement 9. The alert is computed SERVER-SIDE and sent in
+	// the panel, so the form and the list formatter cannot disagree about
+	// whether an obligation is overdue. A null alert means no due date, or
+	// nothing left to chase -- the row is simply omitted rather than showing
+	// a reassuring "not overdue" for an obligation that has no due date at all.
+	if (panel.payment_due_date) {
+		rows.push([
+			__('Payment Due Date'),
+			due_alert_html(panel),
+		]);
+	}
+
 	if (panel.reference_accounting_outstanding !== null && panel.reference_accounting_outstanding !== undefined) {
 		rows.push([
 			__('Invoice accounting outstanding'),
@@ -176,6 +188,30 @@ function draw(frm, $wrapper, panel) {
 	draw_link($panel.find('.yob-link-area'), frm, panel);
 	draw_history($panel.find('.yob-history-area'), frm, panel);
 	draw_actions(frm, panel);
+}
+
+// Colours mirror `payment_request_list.js`; both render the SERVER's state
+// name, so neither invents a band of its own.
+const DUE_ALERT_COLOUR = {
+	not_due: '#198754',
+	due_today: '#fd7e14',
+	overdue_recent: '#e35d6a',
+	overdue_medium: '#dc3545',
+	overdue_severe: '#842029',
+};
+
+function due_alert_html(panel) {
+	const shown = frappe.utils.escape_html(
+		frappe.datetime.str_to_user(panel.payment_due_date)
+	);
+
+	if (!panel.due_alert) return shown;
+
+	const colour = DUE_ALERT_COLOUR[panel.due_alert.state] || 'inherit';
+
+	return `${shown} <span style="color:${colour};font-weight:600;margin-left:6px">${frappe.utils.escape_html(
+		panel.due_alert.label
+	)}</span>`;
 }
 
 function reference_link(panel) {

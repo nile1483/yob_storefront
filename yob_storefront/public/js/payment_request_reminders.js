@@ -252,6 +252,9 @@ function actions(frm, panel) {
 
 	const group = __('Payment Reminders');
 
+	frm.add_custom_button(__('Generate Custom HTML Message'),
+		() => generate_html(frm), group);
+
 	frm.add_custom_button(__('Preview Message'), () => preview(frm), group);
 
 	frm.add_custom_button(__('Send Reminder Now'), () => confirm_send(frm, panel), group);
@@ -271,6 +274,28 @@ function actions(frm, panel) {
 				() => set_state(frm, 'stop'));
 		}, group);
 	}
+}
+
+// Builds the branded HTML from the plain-text note. Confirms before replacing
+// an existing message, and never touches the subject -- the server enforces
+// both, this only asks the question in the right order.
+function generate_html(frm, overwrite) {
+	frappe.call({
+		method: `${API}.generate_custom_html`,
+		args: { payment_request: frm.doc.name, overwrite: overwrite ? 1 : 0 },
+		freeze: true,
+		freeze_message: __('Generating...'),
+	}).then((r) => {
+		const m = r.message || {};
+
+		if (m.status === 'confirm_required') {
+			frappe.confirm(esc(m.message), () => generate_html(frm, true));
+			return;
+		}
+
+		frappe.show_alert({ message: esc(m.message), indicator: 'green' });
+		frm.reload_doc();
+	});
 }
 
 function preview(frm) {
@@ -304,6 +329,14 @@ function preview(frm) {
 		dialog.fields_dict.view.$wrapper.html(`
 			<table class="table table-bordered" style="font-size:12px">
 				${row(__('To'), p.recipient ? esc(p.recipient) : `<span class="text-muted">${__('No recipient resolved')}</span>`)}
+				${p.cc && p.cc.length ? row(__('CC'), esc(p.cc.join(', '))) : ''}
+				${p.bcc && p.bcc.length ? row(__('BCC'), `${esc(p.bcc.join(', '))} <span class="text-muted">${__('(hidden from the recipient)')}</span>`) : ''}
+				${p.attachment_warning
+					? notice('orange', esc(p.attachment_warning))
+					: ''}
+				${row(__('Attachment'), p.attachment
+					? `${esc(p.attachment.doctype)} ${esc(p.attachment.name)}${p.attachment.print_format ? ` &middot; ${esc(p.attachment.print_format)}` : ` &middot; <span class="text-muted">${__('default print format')}</span>`}`
+					: `<span class="text-muted">${esc(p.attachment_note || __('None'))}</span>`)}
 				${row(__('Subject'), esc(p.subject))}
 				${row(__('Template'), esc(p.template_source))}
 				${row(__('Payment Link'), linkline)}

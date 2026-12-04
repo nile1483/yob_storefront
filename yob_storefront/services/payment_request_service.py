@@ -29,7 +29,7 @@ from datetime import timedelta
 
 import frappe
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime, now_datetime
 
 from yob_storefront.api.response import (
     CART_NOT_FOUND,
@@ -136,7 +136,7 @@ def resolve_checkout_token(token, *, allow_closed=False):
     pr = frappe.get_doc("Payment Request", rows[0].name)
 
     # 3 -- expiry, then basic usability.
-    if pr.custom_checkout_expiry and pr.custom_checkout_expiry < now_datetime():
+    if pr.custom_checkout_expiry and get_datetime(pr.custom_checkout_expiry) < now_datetime():
         return error_response(
             CHECKOUT_TOKEN_EXPIRED,
             "This payment link has expired.",
@@ -580,7 +580,8 @@ def issue_checkout_credential(cart, customer):
             if row.name != match.name:
                 _revoke_credential(row.name)
 
-        if match.custom_checkout_expiry and match.custom_checkout_expiry > now_datetime():
+        if (match.custom_checkout_expiry
+                and get_datetime(match.custom_checkout_expiry) > now_datetime()):
             return {"payment_request": match.name, "token": match.custom_checkout_token,
                     "created": False}
 
@@ -850,9 +851,22 @@ def _rotate_credential(pr_name):
 
     token = _new_token()
 
+    # THE TTL FOLLOWS THE OBLIGATION, not the caller (Phase 37A).
+    #
+    # Rotation previously always applied `CHECKOUT_TOKEN_TTL` -- one hour --
+    # which is right for a storefront cart attempt (a live checkout session)
+    # and wrong for a staff-issued link. A reminder that renewed an expired
+    # staff link therefore emailed a customer a credential that died an hour
+    # later, while the Generate action on the same obligation issued one good
+    # for the configured validity. Same obligation, two lifetimes.
+    from yob_storefront.services.collection_service import is_cart_origin
+
+    pr = frappe.get_cached_doc("Payment Request", pr_name)
+    ttl = CHECKOUT_TOKEN_TTL if is_cart_origin(pr) else public_link_ttl()
+
     frappe.db.set_value("Payment Request", pr_name, {
         "custom_checkout_token": token,
-        "custom_checkout_expiry": now_datetime() + CHECKOUT_TOKEN_TTL,
+        "custom_checkout_expiry": now_datetime() + ttl,
     })
     frappe.clear_document_cache("Payment Request", pr_name)
 
@@ -888,7 +902,8 @@ def _new_token() -> str:
 #: How long a backend payment link stays usable. Deliberately far longer than
 #: the one-hour checkout credential: a cart attempt is a live session, while an
 #: invoice link is emailed and paid days later. Overridable per deployment.
-PUBLIC_LINK_TTL_DAYS = 30
+#: Fallback only. The configured value lives in YOB Store Settings.
+PUBLIC_LINK_TTL_DAYS = 120
 
 #: Reference types a backend link may be issued against. Both are members of
 #: ERPNext's own `ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST`.
@@ -896,14 +911,43 @@ BACKEND_REFERENCES = ("Sales Order", "Sales Invoice")
 
 
 def public_link_ttl() -> timedelta:
-    days = frappe.conf.get("yob_public_link_ttl_days") or PUBLIC_LINK_TTL_DAYS
+    """How long a STAFF-generated payment link stays usable.
+
+    Resolution order, most specific first (Phase 37A):
+
+    1. `YOB Store Settings.payment_link_validity_days` -- the merchant-facing
+       control, and the one an administrator can actually see and change;
+    2. `site_config.yob_public_link_ttl_days` -- kept so an existing deployment
+       that set it does not silently change behaviour on upgrade;
+    3. `PUBLIC_LINK_TTL_DAYS`.
+
+    The storefront CART credential is deliberately NOT this: it uses
+    `CHECKOUT_TOKEN_TTL` (one hour), because a cart attempt is a live checkout
+    session rather than a link mailed to somebody to use later.
+    """
+
+    days = None
+
+    try:
+        days = frappe.db.get_single_value(
+            "YOB Store Settings", "payment_link_validity_days")
+    except Exception:
+        # A site mid-migration may not have the field yet. Fall through rather
+        # than refuse to mint a link.
+        days = None
+
+    if not days:
+        days = frappe.conf.get("yob_public_link_ttl_days")
 
     try:
         days = int(days)
     except (TypeError, ValueError):
         days = PUBLIC_LINK_TTL_DAYS
 
-    return timedelta(days=max(1, days))
+    if days < 1:
+        days = PUBLIC_LINK_TTL_DAYS
+
+    return timedelta(days=days)
 
 
 def backend_link_refusal(pr):
@@ -988,7 +1032,8 @@ def issue_public_credential(pr):
     pr.reload()
 
     live = pr.custom_checkout_token and (
-        not pr.custom_checkout_expiry or pr.custom_checkout_expiry > now_datetime()
+        not pr.custom_checkout_expiry
+        or get_datetime(pr.custom_checkout_expiry) > now_datetime()
     )
 
     if live:

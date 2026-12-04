@@ -1,7 +1,7 @@
 import frappe
 from yob_core.api.boundary import yob_api
 from yob_auth.security.decorators import require_application
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime, now_datetime
 
 from yob_storefront.api.response import (
     HTTP_CONFLICT,
@@ -350,7 +350,7 @@ def get_payment_link(payment_request=None, auth_context=None):
     token = pr.custom_checkout_token
 
     if not token or (pr.custom_checkout_expiry
-                     and pr.custom_checkout_expiry < now_datetime()):
+                     and get_datetime(pr.custom_checkout_expiry) < now_datetime()):
         token = rotate_credential(pr.name)
 
     return success_response(

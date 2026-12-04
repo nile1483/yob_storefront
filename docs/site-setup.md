@@ -275,6 +275,12 @@ Classification from a grep of every field name across all non-test source.
 | `store_name` | **ACTIVE / OPTIONAL** | published by `api/cms.py` for the SPA header. `reqd` in the DocType |
 | `store_domain` | **ACTIVE / OPTIONAL** | published by `api/cms.py`. **Not a security control** — the domain check uses `YOB Application.domains` |
 | `store_logo` | **ACTIVE / OPTIONAL** | published by `api/cms.py` |
+| `store_favicon` | **ACTIVE / OPTIONAL** (Phase 37A) | published by `api/cms.py` on BOTH config endpoints, through the same `public_logo_url` verification as `store_logo`. `Attach`, not `Attach Image` (which refuses `.ico`). `.ico` / `.png` / `.svg`. A private file is refused at save and publishes as `null` |
+| `payment_link_validity_days` | **ACTIVE / OPTIONAL** (Phase 37A) | `payment_request_service.public_link_ttl()`, for **backend/shared** payment links only. 1..3650; a blank field is backfilled on save from `site_config.yob_public_link_ttl_days`, else 120. **Cart checkout tokens are unaffected** -- they stay a fixed 1 hour |
+| `reminder_cc` / `reminder_bcc` | **ACTIVE / OPTIONAL** (Phase 37A) | `reminder_service.resolve_copies()`. Comma- or newline-separated; normalised and validated at save; snapshot onto every `YOB Payment Reminder Log` |
+| `default_custom_message_layout` | **ACTIVE / REQUIRED for Generate Custom HTML Message** (Phase 37A) | the Email Template `reminder_service.generate_custom_html()` wraps a plain message in. Must contain `{{ reminder_message }}`. Unset, missing, empty or placeholder-less REFUSES the button with a named message; no other reminder feature needs it |
+| `attach_reference_pdf` + `sales_order_print_format` / `sales_invoice_print_format` | **ACTIVE / OPTIONAL** (Phase 37A) | `reminder_service.attachment_plan()` / `build_attachment()`. **Off by default.** Renders the reference PDF **before** queueing, so a render failure is a `Failed` history row, not a half-sent email. Never attaches a storefront cart attempt order, an unsubmitted document, or another customer's or company's document. **Requires `Print Settings > Send Print as PDF` ON and a working PDF backend.** With it off, or if the render does not produce real PDF bytes, the reminder is recorded `Failed` and **nothing is sent** -- HTML is never attached in a PDF's place. YOB reads that setting and never writes it; the Desk preview warns before you press Send |
+| `disable_native_payment_request_email` | **ACTIVE / OPTIONAL** (Phase 37A) | `payments/native_email.py::suppress_native_email` on `validate`. **Off by default.** Sets `mute_email` on an Inward/Customer/Sales Order\|Sales Invoice/store-company DRAFT request only, and only ever SETS it -- a request muted by hand is never un-muted |
 | ~~`default_terms_page`~~ | **REMOVED (Phase 36C)** | linked a Frappe `Web Page`, was published by `api/cms.py`, was read by nothing. Merchant legal pages are `YOB Storefront Page` documents reached through `footer_menu` and `/pages/:slug`. Existing `Web Page` records were not deleted |
 | ~~`default_privacy_page`~~ | **REMOVED (Phase 36C)** | as above |
 | `allow_guest_purchase` | **PUBLISHED BUT NOT ENFORCED** | the **only** reference is `api/cms.py:50`, which publishes it to the client. **No server-side code gates on it.** Treat it as informational; do not rely on it to permit or forbid guest purchase |
@@ -459,6 +465,60 @@ satisfies `minimum_order_amount` / `maximum_order_amount` (a falsy bound means
 
 **Recommended:** assign at **`reference_doctype = Company`** so every customer
 of that company is covered and **no per-customer payment setup is ever needed.**
+
+### Payment Due Date and overdue tracking (Phase 37A requirement 9)
+
+`Payment Request > Payment Due Date` (`custom_payment_due_date`) is when the
+MONEY is due. It is separate from the reminder `Due / Renewal / Expiry Date`,
+which is what a reminder POLICY measures from.
+
+**Nothing to configure.** It is seeded on insert from the reference document:
+a Sales Invoice's own `due_date`, or a Sales Order whose `payment_schedule`
+gives exactly one distinct date. Anything else stays blank, for staff to fill
+in. It is editable at any time, including after submission, and a cleared or
+corrected value is never overwritten.
+
+The list shows a colour-coded **Due Alert** on that column -- green `Not Due`,
+orange `Due Today`, then light red (1-7 days), red (8-30) and dark red (31+)
+with `Overdue N days`. It is computed on read from today's date, so it is
+always current with no scheduler, and nothing date-dependent is stored. Paid
+and Cancelled requests show no alert; **Partially Paid ones still do**, because
+the remainder is still owed.
+
+`Menu > Show Overdue Only` applies the overdue filter; the column is also a
+standard filter and is indexed.
+
+One-time, for requests created before the field existed:
+
+```bash
+bench --site <site> migrate
+```
+
+`patches/v1_0/backfill_payment_due_date` fills only BLANK fields, only from an
+unambiguous source date, and prints how many it left blank.
+
+### Payment link validity (Phase 37A)
+
+| | |
+| --- | --- |
+| **Cart checkout token** | fixed **1 hour**, `CHECKOUT_TOKEN_TTL`. Not configurable |
+| **Backend / shared link** | `YOB Store Settings > Payment Link Validity (Days)` -> `site_config.yob_public_link_ttl_days` -> **120** (was 30 before 37A) |
+
+Chosen by the obligation's ORIGIN (`is_cart_origin`), not by the caller, so
+raising the configured number can never lengthen a live checkout token.
+
+Set it in Desk, or for a site with no settings row yet:
+
+```bash
+bench --site <site> set-config yob_public_link_ttl_days 180
+```
+
+Bounds are 1..3650; 0 and negatives are refused at save rather than clamped. A
+blank field is backfilled on save -- from the site-config key when it is set, so
+saving Store Settings cannot silently relengthen an existing deployment's links,
+and from 120 otherwise.
+**Expiry kills the credential, not the debt** -- a shorter validity means links
+need rotating more often, never that less money is owed.
 
 ### Required only for online capture
 

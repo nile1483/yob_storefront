@@ -507,7 +507,14 @@ class PublicPageBoundaryCase(BrandingBase):
 class PublicConfigCase(BrandingBase):
     """The signed-out shell gets branding, and strictly nothing else."""
 
-    APPROVED = {"store_name", "store_logo", "footer_copyright", "footer_menu"}
+    #: The complete public key set, maintained BY HAND. Three tests compare the
+    #: projection, the response and a blank-settings response against it, so a
+    #: Store Settings field added for Desk reasons cannot reach signed-out
+    #: visitors unnoticed -- which is exactly how `store_favicon` arrived in
+    #: Phase 37A: these three failed first, and the key was added here only
+    #: because publishing it is deliberate.
+    APPROVED = {"store_name", "store_logo", "store_favicon",
+                "footer_copyright", "footer_menu"}
 
     #: Everything the AUTHENTICATED config carries that a visitor must not see.
     #:

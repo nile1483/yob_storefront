@@ -28,8 +28,13 @@ from yob_storefront.utils.cache import STORE_CONFIG_CACHE
 #:
 #: Adding a field here publishes it to the whole internet. That is the decision
 #: this tuple exists to make explicit, and a test pins the set.
-PUBLIC_CONFIG_FIELDS = ("store_name", "store_logo", "footer_copyright",
-                        "footer_menu")
+PUBLIC_CONFIG_FIELDS = ("store_name", "store_logo", "store_favicon",
+                        "footer_copyright", "footer_menu")
+
+#: Branding attachments. Each is re-verified through `public_logo_url` at
+#: publication, because both responses can reach somebody who must never be
+#: handed a private file path.
+PUBLIC_FILE_FIELDS = ("store_logo", "store_favicon")
 
 
 # ---------------- CONFIG ----------------
@@ -56,11 +61,17 @@ def get_config(auth_context=None):
         # wordmark either way.
         logo_url = public_logo_url(settings.get("store_logo"))
 
+        # Phase 37A. Same rule as the logo, and deliberately the same helper:
+        # a favicon is branding published to signed-out visitors too, so it
+        # must never be able to disclose a private file path.
+        favicon_url = public_logo_url(settings.get("store_favicon"))
+
         data = {
             "company": settings.get("company"),
             "store_name": settings.get("store_name"),
             "store_domain": settings.get("store_domain"),
             "store_logo": logo_url,
+            "store_favicon": favicon_url,
             "default_warehouse": settings.get("default_warehouse"),
             "default_currency": settings.get("default_currency"),
             "default_price_list": settings.get("default_price_list"),
@@ -214,9 +225,10 @@ def get_public_config():
         data = {field: (settings.get(field) or None)
                 for field in PUBLIC_CONFIG_FIELDS}
 
-        # The one field that is an attachment rather than text. Re-checked at
+        # The fields that are attachments rather than text. Re-checked at
         # publication because this response is read by anyone on the internet.
-        data["store_logo"] = public_logo_url(data["store_logo"])
+        for field in PUBLIC_FILE_FIELDS:
+            data[field] = public_logo_url(data.get(field))
 
         return success_response(data, notice="Public store config loaded")
 

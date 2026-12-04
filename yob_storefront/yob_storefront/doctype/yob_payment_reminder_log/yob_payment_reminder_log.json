@@ -23,8 +23,12 @@
   "retry_count",
   "message_section",
   "recipient",
+  "cc",
+  "bcc",
   "subject",
   "template_source",
+  "attachment",
+  "attachment_print_format",
   "message",
   "money_section",
   "currency",
@@ -284,11 +288,39 @@
    "fieldtype": "Small Text",
    "label": "Failure / Skip Reason",
    "read_only": 1
+  },
+  {
+   "description": "Copied addresses as they were when sent.",
+   "fieldname": "cc",
+   "fieldtype": "Small Text",
+   "label": "CC",
+   "read_only": 1
+  },
+  {
+   "description": "Blind-copied addresses as they were when sent. A snapshot: editing the global setting never rewrites this.",
+   "fieldname": "bcc",
+   "fieldtype": "Small Text",
+   "label": "BCC",
+   "read_only": 1
+  },
+  {
+   "description": "The reference document attached as a PDF, if any.",
+   "fieldname": "attachment",
+   "fieldtype": "Data",
+   "label": "Attachment",
+   "read_only": 1
+  },
+  {
+   "description": "Blank means the DocType's default print format was used.",
+   "fieldname": "attachment_print_format",
+   "fieldtype": "Data",
+   "label": "Attachment Print Format",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-03 09:00:00.000000",
+ "modified": "2026-12-04 09:00:00.000000",
  "modified_by": "Administrator",
  "module": "yob_storefront",
  "name": "YOB Payment Reminder Log",

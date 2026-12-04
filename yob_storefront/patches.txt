@@ -9,3 +9,4 @@ yob_storefront.patches.v1_0.map_payment_methods_to_gateways
 yob_storefront.patches.v1_0.stop_copying_item_slug_to_variants
 yob_storefront.patches.v1_0.backfill_collection_status
 yob_storefront.patches.v1_0.drop_retired_legal_page_settings
+yob_storefront.patches.v1_0.backfill_payment_due_date
