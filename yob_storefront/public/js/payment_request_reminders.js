@@ -117,9 +117,8 @@ function draw(frm, $wrapper, panel) {
 		? `${esc(frappe.datetime.str_to_user(panel.last_reminder))} &middot; <span class="text-muted">${__('{0} sent', [panel.reminder_count])}</span>`
 		: `<span class="text-muted">${__('Never')}</span>`));
 
-	rows.push(row(__('Recipient'), panel.recipient
-		? esc(panel.recipient)
-		: `<span class="text-muted">${__('No email address resolved')}</span>`));
+	rows.push(row(__('Recipients'), addresses(panel.recipients, panel.recipient,
+		__('No email address resolved'))));
 
 	rows.push(row(__('Remaining'),
 		`${esc(money(panel.remaining_amount, panel.currency))} &middot; <span class="text-muted">${__('payable now')} ${esc(money(panel.payable_now, panel.currency))}</span>`));
@@ -217,6 +216,22 @@ function show_message(log) {
 		fill_iframe(dialog.fields_dict.view.$wrapper, m.message);
 		dialog.show();
 	});
+}
+
+// Phase 38: a reminder now has a LIST of TO addresses. `fallback` keeps an
+// older server answer (one `recipient` string) rendering correctly.
+function addresses(list, fallback, empty_text) {
+	const all = (list && list.length) ? list : (fallback ? [fallback] : []);
+
+	if (!all.length) {
+		return `<span class="text-muted">${esc(empty_text)}</span>`;
+	}
+
+	const shown = esc(all.join(', '));
+
+	return all.length > 1
+		? `${shown} <span class="text-muted">${__('({0} recipients)', [all.length])}</span>`
+		: shown;
 }
 
 function meta_then_iframe(m) {
@@ -328,7 +343,7 @@ function preview(frm) {
 
 		dialog.fields_dict.view.$wrapper.html(`
 			<table class="table table-bordered" style="font-size:12px">
-				${row(__('To'), p.recipient ? esc(p.recipient) : `<span class="text-muted">${__('No recipient resolved')}</span>`)}
+				${row(__('To'), addresses(p.recipients, p.recipient, __('No recipient resolved')))}
 				${p.cc && p.cc.length ? row(__('CC'), esc(p.cc.join(', '))) : ''}
 				${p.bcc && p.bcc.length ? row(__('BCC'), `${esc(p.bcc.join(', '))} <span class="text-muted">${__('(hidden from the recipient)')}</span>`) : ''}
 				${p.attachment_warning
@@ -362,7 +377,8 @@ function confirm_send(frm, panel) {
 		fields: [{
 			fieldname: 'info', fieldtype: 'HTML',
 			options: `<p>${__('Send a payment reminder to {0} now?',
-				[`<b>${esc(panel.recipient || __('the resolved recipient'))}</b>`])}</p>
+				[`<b>${addresses(panel.recipients, panel.recipient,
+					__('the resolved recipient'))}</b>`])}</p>
 				<p class="text-muted small">${__('It is recorded in the reminder history and counts as the latest reminder for this obligation, which defers the next automatic one by one interval.')}</p>`,
 		}],
 		primary_action_label: __('Send'),

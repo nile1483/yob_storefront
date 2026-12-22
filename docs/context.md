@@ -1081,6 +1081,148 @@ collection evidence. The queued-reminder limitation recorded under Phase 36B is
 unchanged -- CC, BCC and an attachment are all decided at QUEUE time with the
 message, so they share exactly that window.
 
+## Multiple reminder recipients (Phase 38)
+
+A reminder now addresses LISTS. Three stored fields on the obligation, three
+per-customer defaults that seed them, and one resolver every caller shares.
+
+### The fields
+
+| Where | Fieldname | Type |
+| --- | --- | --- |
+| Customer > Settings > Payment Reminder Settings | `custom_yob_reminder_email_template` | Link (Phase 36B, MOVED here) |
+| | `custom_yob_reminder_recipients` | Small Text |
+| | `custom_yob_reminder_cc` | Small Text |
+| | `custom_yob_reminder_bcc` | Small Text |
+| Payment Request > Payment Reminders | `custom_reminder_recipient` | Small Text (WIDENED from Data) |
+| | `custom_reminder_cc` | Small Text |
+| | `custom_reminder_bcc` | Small Text |
+
+All three obligation fields are `allow_on_submit` and `no_copy`, so staff edit
+them on an issued request and an amendment does not inherit them.
+
+**`custom_reminder_recipient` kept its fieldname.** It already held "who this
+reminder goes to", every stored value is a valid single entry in a
+comma-separated list, and `create_custom_fields` updates a definition while
+leaving stored VALUES untouched -- so an existing override survives the widening
+with no patch. A second field beside it would have left two answers to one
+question and a precedence rule to invent.
+
+The Customer section is in ERPNext's own `settings_tab`, not a YOB tab, and like
+the storefront users section it is anchored on the **Tab Break itself**: a
+Section Break anchored on the tab's last field makes `Meta.sort_fields` walk
+into the next tab, which is the defect recorded under Phase 25B.
+
+### Customer lists are DEFAULTS, read exactly once
+
+`apply_default_recipients` runs on `validate` **guarded by `is_new()`**, the
+same shape as `payment_due_service.apply_default_due_date` and for the same
+reason. It seeds
+
+```text
+TO   = the Customer's email_id, then custom_yob_reminder_recipients
+CC   = custom_yob_reminder_cc
+BCC  = custom_yob_reminder_bcc
+```
+
+de-duplicated, onto the new request -- and never looks at the Customer again.
+
+**That `is_new()` guard IS the "once initialized, preserve" rule.** There is no
+separate initialised flag, because a field the seeder filled is
+indistinguishable from one an operator filled and both must be left alone. If
+the seeder ran on every save, an address staff removed would be back after the
+next one, and removing the customer's own address -- which the brief requires --
+would be impossible. *Never overwrite a manually maintained value* has to
+include the value **blank**.
+
+The primary recipient is SEEDED rather than left implicit, so staff can see and
+remove it. An invisible fallback cannot be edited.
+
+Reading the Customer at send time instead would be the bug this design exists to
+avoid: it would silently re-add an address removed from one obligation, and a
+Customer edit would rewrite every open request.
+
+### Resolution
+
+`reminder_service.resolve_recipients(pr)` is the ONE resolver -- scheduler,
+manual send, Desk preview and panel all call it, so they cannot disagree about
+who would be written to.
+
+* **TO** -- the obligation's own list. **Blank falls back to the Customer's
+  email address**, which is what every pre-Phase-38 request stores. A non-blank
+  list is taken exactly as it is; nothing is added to it.
+* **CC / BCC** -- the obligation's lists first, then the site-wide
+  `YOB Store Settings > Reminder CC` / `Reminder BCC`, which still apply to
+  every reminder. **Additive, not overriding**: a merchant copying their
+  accounts mailbox configured that once, site-wide, and a per-obligation list
+  must not quietly switch it off.
+* then de-duplicated case-insensitively across all three groups, **TO over CC
+  over BCC**. A duplicate is only ever dropped from the quieter group --
+  demoting instead would hide a recipient the customer is supposed to see, which
+  is a disclosure decision rather than a de-duplication.
+
+`resolve_recipient()` (singular) survives as the FIRST TO address, because one
+history column, one panel row and the "no recipient" skip still talk about one
+address. It is derived from `resolve_recipients`, so it can never name somebody
+the send would not write to.
+
+### Validation
+
+The same three functions in `utils/email_recipients.py` that Phase 37A gave the
+global lists -- so an address accepted in one place cannot be rejected or
+silently dropped in another. Invalid addresses are REFUSED at save, naming each
+one, and accepted lists are stored canonically (trimmed, de-duplicated, order
+preserved), so the field shows exactly what will be written to.
+
+`validate_recipients` is registered on `validate` **and** on
+`before_update_after_submit`. Frappe runs the latter rather than `validate` on a
+submitted save (`frappe/model/document.py`), and these fields are
+`allow_on_submit` -- so validating only on `validate` would let the ordinary
+edit path store an address the dispatch would then drop.
+
+### Backward compatibility, and why there is no patch
+
+Nothing migrates. An existing Payment Request keeps its blank TO list, which
+still resolves to the Customer's email address at send time -- exactly the
+behaviour it had before this phase. A backfill would have frozen each customer's
+CURRENT address onto every open obligation, so a customer who later corrected
+their email would stop receiving reminders.
+
+### Known limitation: clearing the TO list restores the default
+
+Because blank has to keep meaning "the Customer's own address", emptying the
+field entirely does **not** address nobody -- it falls back. Removing the
+primary while keeping any other recipient works exactly as asked; it is only the
+empty case that reverts. Staff who want no reminder at all turn reminders off,
+which is the switch that says so. `test_an_emptied_list_falls_back_to_the_customer_email`
+pins it so it cannot change unnoticed.
+
+### History and preview
+
+`YOB Payment Reminder Log.recipient` was widened **Data -> Small Text** and now
+stores every TO address the attempt was written to, beside the existing `cc` and
+`bcc` snapshots. Seven addresses exceed the 140 characters a `Data` field holds,
+so a truncated column would have misreported who was written to. It stays in
+`FROZEN`, so history remains append-only and a later template edit still cannot
+rewrite it.
+
+The Desk preview and panel publish `recipients` (the full list) beside the
+existing `recipient` key, so an older client keeps working.
+
+### Unchanged
+
+Eligibility, scheduling, the template fallback, payment-link handling, the
+attachment plan, the manual cooldown, the duplicate-send lock and the
+Phase 36B queued-reminder limitation. No Angular change: the storefront public
+API and `openapi.json` (**3.19.0**) are untouched, because reminder recipients
+are Desk configuration and no storefront endpoint publishes them.
+
+> **The duplicate-delivery investigation is separate and still open.** A
+> reminder with several TO addresses is queued as ONE `Email Queue` row with one
+> recipient row each, exactly as a CC list already was, so this phase neither
+> causes nor worsens the duplicate-copy behaviour observed against Zoho -- but it
+> does mean a site with that problem will see it on TO recipients too.
+
 ## Merchant legal pages: one mechanism (Phase 36C)
 
 `YOB Store Settings.default_terms_page` and `default_privacy_page` were removed,

@@ -151,10 +151,10 @@
    "label": "Message"
   },
   {
+   "description": "Every TO address this attempt was written to, as resolved when it was queued.",
    "fieldname": "recipient",
-   "fieldtype": "Data",
-   "label": "Recipient",
-   "options": "Email",
+   "fieldtype": "Small Text",
+   "label": "Recipients (TO)",
    "read_only": 1
   },
   {

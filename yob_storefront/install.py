@@ -482,19 +482,97 @@ def ensure_custom_fields():
                     ),
                 },
 
+                # --------------------------------------------------------------
+                # PAYMENT REMINDER SETTINGS -- Phase 38.
+                #
+                # In ERPNext's own `settings_tab`, not a YOB tab: these are
+                # per-customer defaults an operator sets once beside the other
+                # customer switches, and a tab of our own for four fields would
+                # push a merchant's real tabs off the screen. The brief says so
+                # explicitly.
+                #
+                # Anchored on the TAB, for the reason recorded above the
+                # storefront-users section: `Meta.sort_fields` resolves a
+                # Section Break custom field by scanning FORWARD from
+                # `insert_after` and stops at a Section Break or at a field of
+                # the ANCHOR'S OWN fieldtype. With a Tab Break anchor it stops
+                # at the next Tab Break, which is the end of the Settings tab --
+                # the position wanted. Anchoring on `is_frozen` (the tab's last
+                # field) would instead walk into the Sales Team tab.
+                # --------------------------------------------------------------
+                {
+                    "fieldname": "custom_yob_payment_reminder_section",
+                    "label": "Payment Reminder Settings",
+                    "fieldtype": "Section Break",
+                    "insert_after": "settings_tab",
+                },
+
                 # Phase 36B. Rung 2 of the reminder template fallback: a
                 # customer who needs their own wording gets it once here
                 # instead of on every Payment Request issued to them.
+                #
+                # MOVED in Phase 38 from the Portal Users tab into the section
+                # above, so every per-customer reminder setting is in one place.
+                # `create_custom_fields` updates an existing field's definition
+                # and leaves its stored VALUE untouched, so this relocation
+                # carries each customer's configured template with it.
                 {
                     "fieldname": "custom_yob_reminder_email_template",
                     "label": "YOB Reminder Email Template",
                     "fieldtype": "Link",
                     "options": "Email Template",
-                    "insert_after": "custom_yob_storefront_users_html",
+                    "insert_after": "custom_yob_payment_reminder_section",
                     "description": (
                         "Used for this customer's payment reminders when the "
                         "Payment Request itself does not specify one. Blank "
                         "falls back to the policy and store templates."
+                    ),
+                },
+
+                # Phase 38. Per-customer reminder recipients. These are
+                # DEFAULTS, seeded onto each new Payment Request and never read
+                # at send time -- see `reminder_service.resolve_recipients`.
+                # Reading them live would silently re-add an address staff had
+                # deliberately removed from one obligation.
+                #
+                # Small Text, not a child table: an address list is text an
+                # operator pastes, and a child table would need its own DocType,
+                # its own permissions and a grid to type three addresses into.
+                # Comma- and newline-separated, parsed by the SAME
+                # `utils/email_recipients.py` the global Store Settings lists
+                # use, so one definition of "a stored address list" serves both.
+                {
+                    "fieldname": "custom_yob_reminder_recipients",
+                    "label": "Additional Reminder Recipients (TO)",
+                    "fieldtype": "Small Text",
+                    "insert_after": "custom_yob_reminder_email_template",
+                    "description": (
+                        "Comma- or newline-separated addresses added to the TO "
+                        "list of every NEW Payment Request for this customer, "
+                        "beside the customer's own email address. Changing this "
+                        "does not alter Payment Requests that already exist."
+                    ),
+                },
+                {
+                    "fieldname": "custom_yob_reminder_cc",
+                    "label": "Reminder CC",
+                    "fieldtype": "Small Text",
+                    "insert_after": "custom_yob_reminder_recipients",
+                    "description": (
+                        "Copied on reminders for this customer's NEW Payment "
+                        "Requests. Applies beside the site-wide Reminder CC in "
+                        "YOB Store Settings, which still applies to every "
+                        "reminder."
+                    ),
+                },
+                {
+                    "fieldname": "custom_yob_reminder_bcc",
+                    "label": "Reminder BCC",
+                    "fieldtype": "Small Text",
+                    "insert_after": "custom_yob_reminder_cc",
+                    "description": (
+                        "Blind-copied on reminders for this customer's NEW "
+                        "Payment Requests. Never revealed to the recipient."
                     ),
                 },
             ],
@@ -811,22 +889,70 @@ def ensure_custom_fields():
                     "no_copy": 1,
                     "description": "Email is the only channel implemented in this phase.",
                 },
+                # Phase 38 WIDENED this field from one address to a list.
+                #
+                # The same fieldname deliberately, not a new one beside it: it
+                # already held "who this reminder goes to", every existing value
+                # is a single valid entry in a comma-separated list, and
+                # `create_custom_fields` updates the definition while leaving
+                # stored values untouched -- so an existing override survives
+                # the widening and keeps working with no patch. A second field
+                # would have left two answers to one question and a precedence
+                # rule to invent.
+                #
+                # `options` is cleared explicitly: `create_custom_fields` merges
+                # only the keys given, so the old `Email` option would otherwise
+                # survive on a fieldtype that has no use for it.
                 {
                     "fieldname": "custom_reminder_recipient",
-                    "label": "Recipient Email Override",
-                    "fieldtype": "Data",
-                    "options": "Email",
+                    "label": "Reminder Recipients (TO)",
+                    "fieldtype": "Small Text",
+                    "options": "",
                     "insert_after": "custom_reminder_channel",
                     "allow_on_submit": 1,
                     "no_copy": 1,
-                    "description": "Blank uses the Customer's own email address.",
+                    "description": (
+                        "Comma- or newline-separated. Seeded on creation from "
+                        "the customer's email address plus their Additional "
+                        "Reminder Recipients, and editable here afterwards. "
+                        "Blank falls back to the customer's own email address."
+                    ),
+                },
+                # Phase 38. Per-obligation CC and BCC, seeded from the Customer
+                # and then owned by this request. They ADD to the site-wide
+                # Reminder CC/BCC in YOB Store Settings rather than replacing
+                # them, so a merchant copying their accounts mailbox on
+                # everything keeps that guarantee.
+                {
+                    "fieldname": "custom_reminder_cc",
+                    "label": "Reminder CC",
+                    "fieldtype": "Small Text",
+                    "insert_after": "custom_reminder_recipient",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "Comma- or newline-separated. Added to the site-wide "
+                        "Reminder CC, which still applies."
+                    ),
+                },
+                {
+                    "fieldname": "custom_reminder_bcc",
+                    "label": "Reminder BCC",
+                    "fieldtype": "Small Text",
+                    "insert_after": "custom_reminder_cc",
+                    "allow_on_submit": 1,
+                    "no_copy": 1,
+                    "description": (
+                        "Comma- or newline-separated. Never revealed to the "
+                        "recipient. Added to the site-wide Reminder BCC."
+                    ),
                 },
                 {
                     "fieldname": "custom_reminder_email_template",
                     "label": "Email Template",
                     "fieldtype": "Link",
                     "options": "Email Template",
-                    "insert_after": "custom_reminder_recipient",
+                    "insert_after": "custom_reminder_bcc",
                     "allow_on_submit": 1,
                     "no_copy": 1,
                     "description": (

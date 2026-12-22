@@ -798,12 +798,34 @@ class DispatchCase(ReminderCase):
         self.assertEqual(self.sent, [])
 
     def test_a_missing_recipient_is_skipped_and_recorded(self):
-        pr, pol = self.obligation(due_in=5)
-        original = frappe.db.get_value("Customer", pr.party, "email_id")
-        frappe.db.set_value("Customer", pr.party, "email_id", None)
-        frappe.clear_document_cache("Customer", pr.party)
+        """A customer with no email address at all, so nothing is addressable.
+
+        PHASE 38 CHANGED WHEN THIS CASE ARISES, and the change is the point of
+        that phase rather than a regression here. The email address is cleared
+        BEFORE the obligation exists, because a Payment Request created while
+        the Customer still had one now stores that address in its own
+        `Reminder Recipients (TO)` list -- and keeps sending to it afterwards.
+        Clearing the Customer no longer silently redirects or stops reminders on
+        requests already issued, which is exactly what
+        "changes to a Payment Request must not modify the Customer master", and
+        its converse, require.
+
+        The assertion itself is unchanged: an obligation with no resolvable
+        recipient is SKIPPED and says so, and nothing is mailed.
+        """
+
+        customer = fx.CUSTOMER
+        original = frappe.db.get_value("Customer", customer, "email_id")
+        frappe.db.set_value("Customer", customer, "email_id", None)
+        frappe.clear_document_cache("Customer", customer)
         self.addCleanup(lambda: frappe.db.set_value(
-            "Customer", pr.party, "email_id", original))
+            "Customer", customer, "email_id", original))
+
+        pr, pol = self.obligation(due_in=5)
+
+        self.assertFalse(
+            pr.get(rs.F_RECIPIENT),
+            "nothing should have been seeded onto the request")
 
         log = rs.send(pr, trigger="Manual")
 

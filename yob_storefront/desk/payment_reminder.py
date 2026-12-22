@@ -76,6 +76,9 @@ def get_reminder_panel(payment_request=None):
         "last_reminder": pr.get(rs.F_LAST_SENT),
         "reminder_count": int(pr.get(rs.F_COUNT) or 0),
         "channel": pr.get(rs.F_CHANNEL) or "Email",
+        # Phase 38. The full resolved TO list, plus its first address under the
+        # key the panel has always published, so an older client keeps working.
+        "recipients": rs.resolve_recipients(pr)["to"],
         "recipient": rs.resolve_recipient(pr),
         "pause_until": pr.get(rs.F_PAUSE_UNTIL),
         "stop_after": pr.get(rs.F_STOP_AFTER),
@@ -168,6 +171,9 @@ def preview_reminder(payment_request=None):
 
     return {
         "payment_request": pr.name,
+        # Requirement 4: the COMPLETE resolved lists, so an operator sees every
+        # address before pressing Send rather than only the first one.
+        "recipients": composed.get("recipients") or [],
         "recipient": composed["recipient"],
         "cc": composed.get("cc") or [],
         "bcc": composed.get("bcc") or [],

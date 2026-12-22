@@ -430,6 +430,13 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
     #: customer who needs their own wording gets it once here rather than on
     #: every Payment Request issued to them.
     REMINDER_TEMPLATE = "custom_yob_reminder_email_template"
+    #: Phase 38. Per-customer reminder recipient DEFAULTS, grouped with the
+    #: template above under one section in ERPNext's own Settings tab.
+    REMINDER_SECTION = "custom_yob_payment_reminder_section"
+    REMINDER_RECIPIENTS = "custom_yob_reminder_recipients"
+    REMINDER_CC = "custom_yob_reminder_cc"
+    REMINDER_BCC = "custom_yob_reminder_bcc"
+    SETTINGS_TAB = "settings_tab"
     TAB = "portal_users_tab"
     LABEL = "YOB Storefront Users"
 
@@ -500,13 +507,14 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
 
     # ------------------------------------------------------- no mirror table
 
-    def test_yob_adds_exactly_these_three_fields_to_customer(self):
+    def test_yob_adds_exactly_these_fields_to_customer(self):
         """A FURTHER YOB field on Customer is a design change, not a detail.
 
         This assertion exists to make growth on a dependency DocType
         deliberate. It was two fields until Phase 36B added the reminder
-        template, which is the kind of decision it is meant to surface -- so
-        the inventory is updated rather than loosened to a subset test.
+        template, and seven since Phase 38 grouped three recipient lists with
+        it -- which is the kind of decision it is meant to surface, so the
+        inventory is updated rather than loosened to a subset test.
         """
 
         yob_fields = frappe.get_all(
@@ -518,7 +526,68 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
             {row.fieldname: row.fieldtype for row in yob_fields},
             {self.SECTION: "Section Break",
              self.HTML: "HTML",
-             self.REMINDER_TEMPLATE: "Link"})
+             self.REMINDER_SECTION: "Section Break",
+             self.REMINDER_TEMPLATE: "Link",
+             self.REMINDER_RECIPIENTS: "Small Text",
+             self.REMINDER_CC: "Small Text",
+             self.REMINDER_BCC: "Small Text"})
+
+    # --------------------------------------------- payment reminder settings
+
+    def test_the_reminder_section_sits_in_the_erpnext_settings_tab(self):
+        """Phase 38 put it there rather than in a YOB tab of its own.
+
+        The nearest PRECEDING Tab Break must be ERPNext's `settings_tab`, which
+        an index comparison alone would not prove: a new tab inserted between
+        them would still satisfy one.
+        """
+
+        tabs = [field.fieldname for field in self.meta.fields
+                if field.fieldtype == "Tab Break"]
+
+        self.assertIn(self.SETTINGS_TAB, tabs,
+                      "ERPNext no longer has a Settings tab on Customer; the "
+                      "section's anchor has to be reconsidered")
+
+        preceding = [name for name in
+                     self.order[:self.order.index(self.REMINDER_SECTION)]
+                     if name in tabs]
+
+        self.assertEqual(preceding[-1], self.SETTINGS_TAB,
+                         f"the reminder settings now render under the "
+                         f"{preceding[-1]!r} tab")
+
+    def test_every_reminder_setting_is_inside_that_section(self):
+        """Including the template field, which Phase 38 MOVED here.
+
+        It used to sit in the Portal Users tab beside the storefront users
+        panel, which is a different concern entirely.
+        """
+
+        for fieldname in (self.REMINDER_TEMPLATE, self.REMINDER_RECIPIENTS,
+                          self.REMINDER_CC, self.REMINDER_BCC):
+            with self.subTest(field=fieldname):
+                self.assertLess(self.order.index(self.REMINDER_SECTION),
+                                self.order.index(fieldname),
+                                f"{fieldname} is no longer inside the Payment "
+                                "Reminder Settings section")
+
+        self.assertLess(self.order.index(self.REMINDER_TEMPLATE),
+                        self.order.index(self.HTML),
+                        "the reminder template has moved back below the "
+                        "storefront users panel")
+
+    def test_the_reminder_section_is_anchored_on_the_tab_break_itself(self):
+        """Not on `is_frozen`: a Section Break anchored on the tab's last field
+        makes `Meta.sort_fields` walk into the NEXT tab, which is the defect
+        recorded in the class docstring for the storefront users section."""
+
+        self.assertEqual(
+            frappe.db.get_value("Custom Field",
+                                {"dt": "Customer",
+                                 "fieldname": self.REMINDER_SECTION},
+                                "insert_after"),
+            self.SETTINGS_TAB)
 
     def test_no_child_table_mirrors_the_access_records(self):
         """`YOB User Application Access` stays the single source of truth.

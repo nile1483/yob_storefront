@@ -51,7 +51,10 @@ from frappe.utils import (
 )
 
 from yob_storefront.services import collection_service as cs
-from yob_storefront.utils.email_recipients import valid_email_list
+from yob_storefront.utils.email_recipients import (
+    normalize_email_list,
+    valid_email_list,
+)
 
 POLICY = "YOB Payment Reminder Policy"
 LOG = "YOB Payment Reminder Log"
@@ -75,7 +78,10 @@ F_STOP_AFTER = "custom_reminder_stop_after"
 F_PAUSE_UNTIL = "custom_reminder_pause_until"
 F_STATUS = "custom_reminder_status"
 F_CHANNEL = "custom_reminder_channel"
+#: Phase 38 widened this from one address to a comma/newline list.
 F_RECIPIENT = "custom_reminder_recipient"
+F_CC = "custom_reminder_cc"
+F_BCC = "custom_reminder_bcc"
 F_TEMPLATE = "custom_reminder_email_template"
 F_SUBJECT = "custom_reminder_subject"
 F_MESSAGE = "custom_reminder_message"
@@ -88,6 +94,19 @@ F_COUNT = "custom_reminder_count"
 
 #: Customer-level template override.
 CUSTOMER_TEMPLATE = "custom_yob_reminder_email_template"
+
+#: Phase 38. Customer-level recipient DEFAULTS, copied onto a new Payment
+#: Request and never consulted again -- see `apply_default_recipients`.
+CUSTOMER_RECIPIENTS = "custom_yob_reminder_recipients"
+CUSTOMER_CC = "custom_yob_reminder_cc"
+CUSTOMER_BCC = "custom_yob_reminder_bcc"
+
+#: The three obligation fields and the Customer field each is seeded from.
+RECIPIENT_FIELDS = (
+    (F_RECIPIENT, CUSTOMER_RECIPIENTS),
+    (F_CC, CUSTOMER_CC),
+    (F_BCC, CUSTOMER_BCC),
+)
 
 #: Minimum gap between two MANUAL sends, so a double-click cannot send twice.
 MANUAL_COOLDOWN_SECONDS = 60
@@ -818,19 +837,238 @@ def resolve_copies() -> dict:
     }
 
 
-def resolve_recipient(pr) -> str | None:
-    """The address a reminder goes to: the override, else the Customer's email."""
+def customer_email(pr) -> str | None:
+    """The Customer's own email address, or None.
+
+    The ORIGINAL primary recipient, and still the fallback for an obligation
+    whose TO list is blank -- which is every Payment Request that predates
+    Phase 38. Resolved live rather than stored, so a customer who corrects
+    their email address fixes their existing reminders too.
+    """
 
     pr = _pr(pr)
-    override = (pr.get(F_RECIPIENT) or "").strip()
-
-    if override:
-        return override
 
     if pr.party_type == "Customer" and pr.party:
         return frappe.db.get_value("Customer", pr.party, "email_id") or None
 
     return None
+
+
+def customer_recipient_defaults(customer) -> dict:
+    """The three per-customer recipient lists, as addresses (Phase 38).
+
+    Read ONLY when a Payment Request is created. They are defaults, not live
+    inputs: resolving them at send time would silently re-add an address that
+    staff had deliberately removed from one obligation, which the brief forbids.
+    """
+
+    if not customer:
+        return {"to": [], "cc": [], "bcc": []}
+
+    row = frappe.db.get_value(
+        "Customer", customer,
+        [CUSTOMER_RECIPIENTS, CUSTOMER_CC, CUSTOMER_BCC], as_dict=True) or {}
+
+    return {
+        "to": valid_email_list(row.get(CUSTOMER_RECIPIENTS)),
+        "cc": valid_email_list(row.get(CUSTOMER_CC)),
+        "bcc": valid_email_list(row.get(CUSTOMER_BCC)),
+    }
+
+
+def deduplicate_recipients(to, cc, bcc) -> dict:
+    """One address, one copy, in the most visible group it appears in.
+
+    Case-insensitive, because `A@x.com` and `a@x.com` are one mailbox. The
+    precedence is TO over CC over BCC, stated by the brief and correct on its
+    own merits: an address promoted to TO is MORE visible, so a duplicate can
+    only ever be dropped from the quieter group. Demoting instead -- keeping
+    the BCC copy and dropping the TO -- would hide a recipient the customer is
+    supposed to see, which is a disclosure decision, not a de-duplication.
+
+    Order inside each group is preserved, so the list an operator typed is the
+    list the log records.
+    """
+
+    seen = set()
+    out = {}
+
+    for key, group in (("to", to), ("cc", cc), ("bcc", bcc)):
+        kept = []
+
+        for address in group:
+            fold = address.lower()
+
+            if fold in seen:
+                continue
+
+            seen.add(fold)
+            kept.append(address)
+
+        out[key] = kept
+
+    return out
+
+
+def resolve_recipients(pr) -> dict:
+    """Everyone this reminder goes to: ``{"to": [], "cc": [], "bcc": []}``.
+
+    THE ONE RESOLVER. The scheduler, the manual send, the Desk preview and the
+    panel all call it, so they cannot disagree about who would be written to.
+
+    Composition:
+
+    * **TO** -- the obligation's own list. Blank falls back to the Customer's
+      email address, which is what every pre-Phase-38 request stores and what
+      requirement 5 keeps working. A NON-blank list is taken exactly as it is:
+      nothing is added to it, so an operator who removed the customer's own
+      address from one obligation keeps that decision.
+    * **CC / BCC** -- the obligation's own lists FIRST, then the site-wide
+      lists from `YOB Store Settings`, which still apply to every reminder.
+      Additive rather than overriding: a merchant copying their accounts
+      mailbox on everything configured that once, site-wide, and a
+      per-obligation list must not quietly switch it off.
+
+    Then de-duplicated across all three groups.
+    """
+
+    pr = _pr(pr)
+    copies = resolve_copies()
+
+    to = valid_email_list(pr.get(F_RECIPIENT))
+
+    if not to:
+        fallback = customer_email(pr)
+        to = [fallback] if fallback else []
+
+    cc = valid_email_list(pr.get(F_CC)) + copies["cc"]
+    bcc = valid_email_list(pr.get(F_BCC)) + copies["bcc"]
+
+    return deduplicate_recipients(to, cc, bcc)
+
+
+def resolve_recipient(pr) -> str | None:
+    """The FIRST address a reminder goes to, or None.
+
+    Kept because a single address is still what one history column, one panel
+    row and the "no recipient" skip reason talk about. It is derived from
+    `resolve_recipients` rather than resolving anything itself, so it can never
+    name somebody the send would not write to.
+    """
+
+    to = resolve_recipients(pr)["to"]
+
+    return to[0] if to else None
+
+
+# ---------------------------------------------------------
+# RECIPIENT DEFAULTS AND VALIDATION (Phase 38)
+# ---------------------------------------------------------
+
+def apply_default_recipients(doc, method=None):
+    """Seed a NEW Payment Request's recipient lists from its Customer.
+
+    ON INSERT ONLY, exactly like `payment_due_service.apply_default_due_date`
+    and for the same reason: these are DEFAULTS. If this ran on every save,
+    an address staff removed would be back after the next one, and removing the
+    customer's own address -- which the brief requires -- would be impossible.
+    "Never overwrite a manually maintained value" has to include the value
+    `blank`.
+
+    That `is_new()` guard IS the "once initialized, preserve" rule. There is no
+    separate initialised flag, because a field this function has already filled
+    is indistinguishable from one an operator filled, and both must be left
+    alone.
+
+    An existing request is therefore untouched, and no patch backfills one:
+    its blank TO list still resolves to the Customer's email address at send
+    time, which is precisely the behaviour it had before this phase.
+    """
+
+    if doc.doctype != "Payment Request" or not doc.is_new():
+        return
+
+    if doc.party_type != "Customer" or not doc.party:
+        return
+
+    # Nothing to seed onto a request that already carries its own lists -- an
+    # amended or API-created document may arrive with them filled in.
+    if any(doc.get(field) for field, _customer_field in RECIPIENT_FIELDS):
+        return
+
+    defaults = customer_recipient_defaults(doc.party)
+
+    # The primary recipient leads the TO list, then the customer's additions.
+    # Seeded rather than left implicit so that staff can SEE and remove it --
+    # an empty field with an invisible fallback cannot be edited.
+    primary = customer_email(doc)
+    to = ([primary] if primary else []) + defaults["to"]
+
+    groups = deduplicate_recipients(to, defaults["cc"], defaults["bcc"])
+
+    for field, key in ((F_RECIPIENT, "to"), (F_CC, "cc"), (F_BCC, "bcc")):
+        if groups[key]:
+            doc.set(field, ", ".join(groups[key]))
+
+
+def _validate_address_field(doc, fieldname, label):
+    """Normalise one stored list, or refuse the save naming what was wrong."""
+
+    raw = doc.get(fieldname)
+
+    if not raw:
+        return
+
+    cleaned, invalid = normalize_email_list(raw)
+
+    if invalid:
+        frappe.throw(
+            _("{0} contains invalid email addresses: {1}").format(
+                label, ", ".join(invalid)),
+            title=_("Invalid Reminder Recipients"),
+        )
+
+    doc.set(fieldname, ", ".join(cleaned))
+
+
+def validate_recipients(doc, method=None):
+    """Check and canonicalise a Payment Request's recipient lists on save.
+
+    Registered on `validate` AND on `before_update_after_submit`: all three
+    fields are `allow_on_submit`, and Frappe runs `before_update_after_submit`
+    rather than `validate` on a submitted save
+    (`frappe/model/document.py`), so validating only on `validate` would let
+    an edit made after submission -- the ordinary case for these fields --
+    store an address the dispatch would then silently drop.
+
+    Stored back in canonical form, so what an operator sees in the field is
+    exactly the list that will be written to.
+    """
+
+    if doc.doctype != "Payment Request":
+        return
+
+    _validate_address_field(doc, F_RECIPIENT, _("Reminder Recipients (TO)"))
+    _validate_address_field(doc, F_CC, _("Reminder CC"))
+    _validate_address_field(doc, F_BCC, _("Reminder BCC"))
+
+
+def validate_customer_recipients(doc, method=None):
+    """Check and canonicalise a Customer's reminder recipient defaults.
+
+    The same three checks as the obligation's own lists and as
+    `YOB Store Settings.validate_reminder_recipients`, through the same
+    `utils/email_recipients.py` functions -- so an address accepted in one
+    place cannot be rejected or silently dropped in another.
+    """
+
+    if doc.doctype != "Customer":
+        return
+
+    _validate_address_field(doc, CUSTOMER_RECIPIENTS,
+                            _("Additional Reminder Recipients (TO)"))
+    _validate_address_field(doc, CUSTOMER_CC, _("Reminder CC"))
+    _validate_address_field(doc, CUSTOMER_BCC, _("Reminder BCC"))
 
 
 def resolve_payment_url(pr, *, create=False) -> tuple[str | None, str]:
@@ -1179,14 +1417,17 @@ def compose(pr, *, create_link=False, summary=None) -> dict:
     context = build_context(pr, summary, url)
     stage = stage_for(pr)
 
-    copies = resolve_copies()
+    groups = resolve_recipients(pr)
     plan = attachment_plan(pr)
 
     return {
         "payment_request": pr.name,
-        "recipient": resolve_recipient(pr),
-        "cc": copies["cc"],
-        "bcc": copies["bcc"],
+        # The whole TO list, plus its first address under the name the panel,
+        # the history column and the "no recipient" skip have always used.
+        "recipients": groups["to"],
+        "recipient": groups["to"][0] if groups["to"] else None,
+        "cc": groups["cc"],
+        "bcc": groups["bcc"],
         "attachment": plan,
         "subject": render(chosen["subject"], context),
         "body": render(chosen["body"], context),
@@ -1221,7 +1462,9 @@ def _log(pr, *, status, trigger, scheduled_on, composed=None, reason=None,
     doc.channel = (composed or {}).get("channel") or pr.get(F_CHANNEL) or "Email"
     doc.scheduled_on = scheduled_on
     doc.attempted_on = now_datetime()
-    doc.recipient = (composed or {}).get("recipient")
+    # The ACTUAL list written to, not just its first address: requirement 4
+    # asks the history to record who was really written to.
+    doc.recipient = ", ".join((composed or {}).get("recipients") or []) or None
     doc.subject = (composed or {}).get("subject")
     doc.message = (composed or {}).get("body")
     doc.template_source = (composed or {}).get("template_source")
@@ -1326,11 +1569,11 @@ def send(pr, *, trigger="Automatic", scheduled_on=None):
     if failure is not None:
         return _fail(pr, trigger, scheduled_on, composed, failure)
 
-    if not composed["recipient"]:
+    if not composed["recipients"]:
         log = _log(pr, status="Skipped", trigger=trigger, scheduled_on=scheduled_on,
                    composed=composed,
-                   reason=_("No recipient: the Customer has no email address and "
-                            "no override is set."))
+                   reason=_("No recipient: the reminder recipient list is empty "
+                            "and the Customer has no email address."))
         refresh_schedule(pr)
         return log
 
@@ -1363,7 +1606,7 @@ def send(pr, *, trigger="Automatic", scheduled_on=None):
 
     try:
         queue = frappe.sendmail(
-            recipients=[composed["recipient"]],
+            recipients=composed["recipients"],
             cc=composed.get("cc") or None,
             # BCC is passed to Frappe's mailer, which addresses those copies
             # separately -- it never appears in the headers the recipient sees.

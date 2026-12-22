@@ -256,6 +256,22 @@ HOOK_DEFAULT_PAYMENT_DUE = (
 HOOK_SUPPRESS_NATIVE_EMAIL = (
     "yob_storefront.payments.native_email.suppress_native_email"
 )
+
+# Phase 38. Seeds the three reminder recipient lists from the Customer on
+# INSERT only (a default, never re-asserted), and validates/canonicalises them
+# on every save. The validator is also registered on
+# `before_update_after_submit`, because all three fields are `allow_on_submit`
+# and Frappe runs that event instead of `validate` on a submitted save -- which
+# is the ordinary way these fields get edited.
+HOOK_DEFAULT_REMINDER_RECIPIENTS = (
+    "yob_storefront.services.reminder_service.apply_default_recipients"
+)
+HOOK_VALIDATE_REMINDER_RECIPIENTS = (
+    "yob_storefront.services.reminder_service.validate_recipients"
+)
+HOOK_VALIDATE_CUSTOMER_RECIPIENTS = (
+    "yob_storefront.services.reminder_service.validate_customer_recipients"
+)
 HOOK_REMINDER_REFERENCE = (
     "yob_storefront.payments.reminder_hooks.refresh_for_reference"
 )
@@ -292,9 +308,14 @@ doc_events = {
         # `read_only` does not stop `doc.save()` or `frappe.client.set_value`
         # from setting the field, and on the update-after-submit path the
         # document's own write lands after the post-save hooks.
+        # The default must be seeded BEFORE the validator canonicalises what it
+        # wrote, so the stored form is the same whoever filled the field.
         "validate": [HOOK_PROJECT_BEFORE_WRITE, HOOK_SUPPRESS_NATIVE_EMAIL,
-                     HOOK_DEFAULT_PAYMENT_DUE],
-        "before_update_after_submit": HOOK_PROJECT_BEFORE_WRITE,
+                     HOOK_DEFAULT_PAYMENT_DUE,
+                     HOOK_DEFAULT_REMINDER_RECIPIENTS,
+                     HOOK_VALIDATE_REMINDER_RECIPIENTS],
+        "before_update_after_submit": [HOOK_PROJECT_BEFORE_WRITE,
+                                       HOOK_VALIDATE_REMINDER_RECIPIENTS],
         # AFTER the write, for the lifecycle events that change the answer
         # without the field having been touched.
         "after_insert": [HOOK_COLLECTION_STATUS, HOOK_REMINDER_SCHEDULE],
@@ -321,6 +342,7 @@ doc_events = {
     # ---------------- CUSTOMER ----------------
 
     "Customer": {
+        "validate": HOOK_VALIDATE_CUSTOMER_RECIPIENTS,
         "on_update": "yob_storefront.utils.cache.clear_customer_cache",
         "after_insert": "yob_storefront.utils.cache.clear_customer_cache"
     },
