@@ -75,6 +75,11 @@ doctype_js = {
         # `desk.storefront_users`, so `YOB User Application Access` stays the one
         # source of truth and its role-sync hooks stay in charge of the role.
         "public/js/customer_storefront_users.js",
+        # Settings tab -> Payment Reminder Settings -> Update Existing Payment
+        # Requests (Phase 38.1). Confirms, then calls
+        # `desk.payment_reminder.apply_recipient_update`; it decides nothing
+        # itself and writes nothing to the Customer.
+        "public/js/customer_reminder_recipients.js",
     ],
     # Payment Request > YOB Payment (Phase 34B). Renders an HTML custom field
     # from `desk.payment_request`; it stores no display values, and the public

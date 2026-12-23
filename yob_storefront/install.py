@@ -575,6 +575,32 @@ def ensure_custom_fields():
                         "Payment Requests. Never revealed to the recipient."
                     ),
                 },
+
+                # Phase 38.1. The three fields above are defaults for requests
+                # issued FROM NOW ON; this button applies them to the ones
+                # already open. An explicit operator action rather than a hook:
+                # an automatic sync is precisely what
+                # `reminder_service.apply_default_recipients` exists to prevent,
+                # because it would re-add an address staff had removed from one
+                # obligation.
+                #
+                # A Button FIELD rather than a toolbar button, so the action
+                # sits with the settings it acts on. An operator reading the
+                # three lists can act on them without hunting through a menu,
+                # and the button cannot be mistaken for one that applies to
+                # something else on the form.
+                {
+                    "fieldname": "custom_yob_update_reminder_recipients",
+                    "label": "Update Existing Payment Requests",
+                    "fieldtype": "Button",
+                    "insert_after": "custom_yob_reminder_bcc",
+                    "description": (
+                        "Adds the three lists above to this customer's unpaid "
+                        "and partially paid Payment Requests. Existing "
+                        "recipients are kept; nothing is removed and no email "
+                        "is sent."
+                    ),
+                },
             ],
             "Payment Request": [
                 {

@@ -1071,6 +1071,233 @@ def validate_customer_recipients(doc, method=None):
     _validate_address_field(doc, CUSTOMER_BCC, _("Reminder BCC"))
 
 
+# ---------------------------------------------------------
+# APPLYING CUSTOMER DEFAULTS TO EXISTING OBLIGATIONS (Phase 38.1)
+# ---------------------------------------------------------
+#
+# Phase 38 seeds a NEW Payment Request and then never looks at the Customer
+# again, which is what makes a removed recipient stay removed. The cost of that
+# rule is that configuring a customer does nothing for the obligations already
+# issued to them. This is the OPERATOR ACTION that closes the gap: additive,
+# idempotent, explicitly invoked, and never a hook -- an automatic sync would
+# be the very re-assertion `apply_default_recipients` exists to prevent.
+
+#: The savepoint each obligation's update runs inside, so one failure neither
+#: rolls back the obligations already updated nor stops the ones after it --
+#: the same reason `send()` records a skip instead of raising.
+SYNC_SAVEPOINT = "yob_recipient_sync"
+
+
+def merge_customer_recipients(pr, defaults) -> dict | None:
+    """What this obligation's three lists BECOME, or None if nothing changes.
+
+    Purely additive. Existing addresses are kept whatever the Customer now
+    says, so an address staff added by hand survives, and one REMOVED from the
+    Customer master is not removed from obligations that already carry it --
+    this operation adds recipients and never takes one away.
+
+    The global `YOB Store Settings` CC/BCC are deliberately NOT merged in.
+    `resolve_recipients` adds them at send time, to every reminder; copying
+    them into each obligation would freeze today's site-wide list onto each
+    one, so a merchant who later changed their accounts mailbox would keep
+    copying the old one forever. That is why this function composes from the
+    primitives rather than calling `resolve_recipients`.
+    """
+
+    to = valid_email_list(pr.get(F_RECIPIENT))
+
+    # A BLANK TO list means "the Customer's own address" (the Phase 38
+    # fallback). Merging additions into it would make the list non-blank, and a
+    # non-blank list is taken exactly as it is -- so the primary has to be
+    # written down here or the merge would SILENTLY DROP the customer.
+    #
+    # Only when something actually joins the list, though. Materialising the
+    # primary on an obligation that gains no TO addresses would freeze the
+    # customer's current email onto it for nothing, which is exactly the
+    # backfill Phase 38 refused: a customer who later corrects their address
+    # would stop receiving reminders about it.
+    if not to and defaults["to"]:
+        primary = customer_email(pr)
+
+        if primary:
+            to = [primary]
+
+    groups = deduplicate_recipients(
+        to + defaults["to"],
+        valid_email_list(pr.get(F_CC)) + defaults["cc"],
+        valid_email_list(pr.get(F_BCC)) + defaults["bcc"],
+    )
+
+    proposed = {}
+    changed = False
+
+    for field, key in ((F_RECIPIENT, "to"), (F_CC, "cc"), (F_BCC, "bcc")):
+        value = ", ".join(groups[key]) or None
+        proposed[field] = value
+
+        if value != (pr.get(field) or None):
+            changed = True
+
+    # IDEMPOTENCE, stated as a return value: a second run finds every address
+    # already present, proposes exactly what is stored, and reports no change.
+    return proposed if changed else None
+
+
+def requests_open_for(customer) -> list[str]:
+    """Every obligation of this customer that still owes money.
+
+    ELIGIBILITY, exactly: `party_type` is Customer and `party` is this one, the
+    document is a draft or submitted (`docstatus` 0 or 1, so a cancelled
+    document is excluded by the query), and its live collection status is not
+    in `collection_service.UNCOLLECTIBLE_STATUSES` -- which is `Paid` and
+    `Cancelled`, the two the brief excludes.
+
+    `derived_status()` is the authority, recalculated per row. The stored
+    projection is never consulted; it is display and filtering only, and a
+    stale one must not decide which obligations an operator's action reaches.
+
+    So `Awaiting Payment`, `Processing`, `Failed` and `Expired` are all
+    INCLUDED. Each still owes the money -- expiry kills the credential and not
+    the debt -- and each can still be reminded about, so each needs its
+    recipients configured. A paused or stopped obligation is included for the
+    same reason: reminders may be resumed, and the recipient list is not the
+    switch that decides whether they are.
+
+    `frappe.get_list`, not `get_all`: this runs for a Desk user, so the listing
+    must be permission-filtered. An operator restricted to some customers can
+    neither see nor touch another's obligations here.
+    """
+
+    names = frappe.get_list(
+        "Payment Request",
+        filters={
+            "party_type": "Customer",
+            "party": customer,
+            "docstatus": ["in", [0, 1]],
+        },
+        pluck="name",
+        order_by="name asc",
+        limit_page_length=0,
+    )
+
+    return [name for name in names
+            if cs.derived_status(name) not in cs.UNCOLLECTIBLE_STATUSES]
+
+
+def plan_recipient_update(customer) -> dict:
+    """What applying this Customer's recipient lists WOULD do. Reads only.
+
+    The confirmation an operator approves is built from this, and `apply` calls
+    it again server-side rather than trusting anything the browser sends back --
+    the count in a dialog is information, never authority.
+    """
+
+    customer = (customer or "").strip()
+    defaults = customer_recipient_defaults(customer)
+    names = requests_open_for(customer)
+
+    changes = []
+
+    for name in names:
+        proposed = merge_customer_recipients(
+            frappe.get_doc("Payment Request", name), defaults)
+
+        if proposed:
+            changes.append({"payment_request": name, "values": proposed})
+
+    return {
+        "customer": customer,
+        "defaults": defaults,
+        "configured": bool(defaults["to"] or defaults["cc"] or defaults["bcc"]),
+        "eligible": len(names),
+        "changes": changes,
+        "unchanged": len(names) - len(changes),
+    }
+
+
+def apply_recipient_update(customer) -> dict:
+    """Add this Customer's recipient lists to its open obligations.
+
+    WRITES THE THREE FIELDS AND NOTHING ELSE, with
+    `db.set_value(..., update_modified=False)` -- which is how
+    `desk.payment_reminder.generate_custom_html` already writes an
+    `allow_on_submit` reminder field on an ISSUED request, for the reason
+    recorded there: a full save of a submitted Payment Request is a mutation
+    the payment phases exist to prevent. One UPDATE per obligation, no
+    controller, no `on_change`, no `modified` move, no Version row.
+
+    That matters here more than anywhere, because this runs over a whole
+    receivables ledger at once. Requirement 5 forbids touching reminder
+    schedules, policies, templates, payment links, collection status or
+    amounts; a `save()` would fire `before_update_after_submit` and
+    `on_update_after_submit`, which refresh the stored collection projection
+    and the reminder schedule. Both are idempotent, so nothing would in fact
+    change -- but "nothing changed because every recomputation happened to
+    agree" is a weaker guarantee than "nothing else was written", and the
+    second is the one an operator is owed when they press this on 200 rows.
+
+    Validation is not skipped, it has already happened: every address in
+    `change["values"]` came out of `merge_customer_recipients`, which composes
+    through the same `utils/email_recipients.py` functions and the same
+    `deduplicate_recipients` that `validate_recipients` would apply -- so what
+    is stored is already canonical. An address that is invalid in STORED data
+    is dropped and logged by `valid_email_list` rather than raised, which is
+    right for a sweep: one legacy typo on one obligation must not refuse the
+    operator's whole action.
+
+    Each obligation is written inside its own savepoint. A sweep must not lose
+    the work it has already done because one row refused, and a refusal must be
+    REPORTED rather than counted as an update.
+
+    Sends nothing. No reminder is composed, queued or logged, and no history
+    row is written -- this changes configuration, not correspondence.
+    """
+
+    plan = plan_recipient_update(customer)
+
+    updated = []
+    failures = []
+
+    for change in plan["changes"]:
+        name = change["payment_request"]
+
+        frappe.db.savepoint(SYNC_SAVEPOINT)
+
+        try:
+            # Per-document, because the listing proved READ access and this is
+            # a WRITE. A list condition and a document check must agree, and
+            # hiding a row is not the same as protecting it. `db.set_value`
+            # performs no permission check of its own, so this IS the check.
+            frappe.get_doc("Payment Request", name).check_permission("write")
+
+            frappe.db.set_value("Payment Request", name, change["values"],
+                                update_modified=False)
+            frappe.clear_document_cache("Payment Request", name)
+            updated.append(name)
+
+        except Exception as exc:
+            frappe.db.rollback(save_point=SYNC_SAVEPOINT)
+            failures.append({"payment_request": name, "reason": str(exc)})
+            frappe.log_error(
+                f"{name}: {exc}",
+                "YOB Reminder Recipient Bulk Update")
+
+    return {
+        "customer": plan["customer"],
+        "defaults": plan["defaults"],
+        "eligible": plan["eligible"],
+        # SKIPPED means "needed nothing" -- an obligation already carrying every
+        # address. A FAILURE is counted and named separately, never folded in
+        # here, because an operator reading "12 updated, 3 skipped" must not be
+        # looking at three obligations that actually refused.
+        "skipped": plan["unchanged"],
+        "updated": len(updated),
+        "updated_requests": updated,
+        "failed": len(failures),
+        "failures": failures,
+    }
+
+
 def resolve_payment_url(pr, *, create=False) -> tuple[str | None, str]:
     """The payment link to put in the message, and a note about how it was got.
 

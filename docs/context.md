@@ -1223,6 +1223,154 @@ are Desk configuration and no storefront endpoint publishes them.
 > causes nor worsens the duplicate-copy behaviour observed against Zoho -- but it
 > does mean a site with that problem will see it on TO recipients too.
 
+## Applying recipients to existing obligations (Phase 38.1)
+
+Phase 38 left one gap by design. The Customer's lists are DEFAULTS, read once
+when an obligation is created and never again -- which is what makes an address
+staff removed stay removed -- so configuring a customer does nothing for the
+Payment Requests already issued to them. This is the operator action that closes
+it.
+
+```text
+Customer > Settings > Payment Reminder Settings
+    [ Update Existing Payment Requests ]      custom_yob_update_reminder_recipients
+```
+
+A **Button custom field** inside that section rather than a toolbar button, so
+the action sits with the three lists it acts on. It is placed last, below them:
+an action rendered above its own inputs reads as applying to something else, and
+`test_every_reminder_setting_is_inside_that_section` now pins that order.
+
+### It is an action, never a hook
+
+There is deliberately **no automatic synchronisation**. An `on_update` hook on
+Customer that pushed the lists outward would be exactly the re-assertion
+`apply_default_recipients` exists to prevent: it would silently re-add an
+address staff had removed from one obligation, and a customer edit would rewrite
+every open request. The button is the whole mechanism, and pressing it is the
+decision.
+
+### Eligibility, exactly
+
+| Condition | Value |
+| --- | --- |
+| `party_type` | `Customer` |
+| `party` | the customer whose form the button was pressed on |
+| `docstatus` | `0` or `1` -- draft and submitted; a cancelled document is excluded by the query |
+| live collection status | **not** in `collection_service.UNCOLLECTIBLE_STATUSES` (`Paid`, `Cancelled`) |
+
+`derived_status()` is the authority, recalculated per row. The stored projection
+is never consulted -- it is display and filtering only, and a stale one must not
+decide which obligations an operator's action reaches.
+`test_eligibility_asks_the_live_status_not_the_stored_projection` forges it in
+both directions to prove it.
+
+So `Awaiting Payment`, `Processing`, `Failed` and `Expired` are all **included**.
+Each still owes the money -- expiry kills the credential and not the debt -- and
+each can still be reminded about, so each needs its recipients configured. A
+paused or stopped obligation is included for the same reason: reminders may be
+resumed, and the recipient list is not the switch that decides whether they are.
+
+`frappe.get_list`, never `get_all`, so the listing is permission-filtered and an
+operator restricted to some customers cannot reach another's obligations.
+
+### The merge is additive and idempotent
+
+```text
+TO   existing list  +  custom_yob_reminder_recipients
+CC   existing list  +  custom_yob_reminder_cc
+BCC  existing list  +  custom_yob_reminder_bcc
+     then deduplicate_recipients(), case-insensitively, TO over CC over BCC
+```
+
+Existing addresses are kept whatever the Customer now says. An address **removed
+from the Customer master is not removed** from obligations that already carry
+it: this operation adds recipients and never takes one away. A second run finds
+every address already present, proposes exactly what is stored, and reports no
+change -- which is what makes repeated clicking safe.
+
+**A blank TO list is the interesting case, and it is handled two ways.** Blank
+means "the customer's own address" (the Phase 38 fallback), and a non-blank list
+is taken exactly as it is, so:
+
+* if something joins the TO list, the **primary is written down first** --
+  otherwise the merge would silently stop addressing the customer;
+* if nothing joins it, the TO list is **left blank**. Materialising the primary
+  for nothing would freeze the customer's current email onto the obligation,
+  which is the backfill Phase 38 refused: a customer who later corrected their
+  address would stop being reminded about it.
+
+**The site-wide `YOB Store Settings` CC/BCC are never copied in.**
+`resolve_recipients` adds them at send time, to every reminder; writing them into
+each row would freeze today's list onto each one, so a merchant who later changed
+their accounts mailbox would keep copying the old one from every obligation that
+had been through this button. `merge_customer_recipients` therefore composes from
+the primitives rather than calling `resolve_recipients`.
+
+### What is written, and what is not
+
+One `db.set_value(..., update_modified=False)` per obligation, carrying the three
+fields and nothing else -- the same way `desk.payment_reminder.generate_custom_html`
+already writes an `allow_on_submit` reminder field on an ISSUED request, for the
+reason recorded there: a full save of a submitted Payment Request is a mutation
+the payment phases exist to prevent.
+
+That choice matters more here than anywhere, because this runs over a whole
+receivables ledger at once. A `save()` would fire `before_update_after_submit`
+and `on_update_after_submit`, which refresh the stored collection projection and
+the reminder schedule. Both are idempotent, so nothing would in fact change --
+but *"nothing changed because every recomputation happened to agree"* is a weaker
+guarantee than *"nothing else was written"*, and the second is the one an
+operator is owed when they press this on 200 rows.
+`test_nothing_but_the_three_recipient_fields_is_written` compares eighteen
+columns before and after, `modified` included.
+
+Validation is not skipped, it has already happened: every address written came
+out of `merge_customer_recipients`, which composes through the same
+`utils/email_recipients.py` functions and the same `deduplicate_recipients` that
+`validate_recipients` would apply, so what is stored is already canonical. An
+address that is invalid in STORED data is dropped and logged by
+`valid_email_list` rather than raised -- right for a sweep, where one legacy typo
+must not refuse the operator's whole action.
+
+### Confirmation, failures and permissions
+
+`preview_recipient_update` is a pure read that answers the eligible count, the
+three configured lists and how many obligations would actually change; the dialog
+is built from it, and `apply_recipient_update` **re-plans server-side** rather
+than trusting anything the browser sends back. A count in a dialog is
+information, never authority.
+
+Each obligation is written inside its own savepoint, so one refusal neither
+rolls back the obligations already updated nor stops the ones after it. A
+refusal is **counted and named separately** -- never folded into the skipped
+count, because an operator reading "12 updated, 3 skipped" must not be looking at
+three that actually failed.
+
+Permissions are two checks for two DocTypes: **read** on the Customer
+(record-level, so a User Permission restriction cannot be bypassed; nothing on
+the customer master is modified, so demanding write would be strictly broader
+than the task needs) and **write** on Payment Request, re-checked per document
+because a list condition and a document check must agree. Exercised as real
+users -- Administrator is permission-blind.
+
+### It sends nothing
+
+No reminder is composed, queued or logged; no history row is written; no
+schedule, policy, template, payment link, collection status or amount changes.
+This changes configuration, not correspondence, and every case in
+`tests/test_phase38_1_bulk_recipients.py` asserts the mailer was never called.
+
+### Known limitation: no audit trail per obligation
+
+`update_modified=False` means no `modified` move and no `Version` row, so a
+changed recipient list is not attributable from the document's own history. That
+is the existing convention for these fields (`generate_custom_html` writes the
+same way) and it is what keeps the bulk operation from re-dating a merchant's
+ledger -- but it does mean the record of who ran this, and when, is the operator's
+completion message and the `Error Log` entries for any failures, not the Payment
+Request itself.
+
 ## Merchant legal pages: one mechanism (Phase 36C)
 
 `YOB Store Settings.default_terms_page` and `default_privacy_page` were removed,

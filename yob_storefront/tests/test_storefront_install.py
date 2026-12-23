@@ -436,6 +436,8 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
     REMINDER_RECIPIENTS = "custom_yob_reminder_recipients"
     REMINDER_CC = "custom_yob_reminder_cc"
     REMINDER_BCC = "custom_yob_reminder_bcc"
+    #: Phase 38.1. Applies the three lists above to obligations already issued.
+    REMINDER_SYNC = "custom_yob_update_reminder_recipients"
     SETTINGS_TAB = "settings_tab"
     TAB = "portal_users_tab"
     LABEL = "YOB Storefront Users"
@@ -512,9 +514,10 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
 
         This assertion exists to make growth on a dependency DocType
         deliberate. It was two fields until Phase 36B added the reminder
-        template, and seven since Phase 38 grouped three recipient lists with
-        it -- which is the kind of decision it is meant to surface, so the
-        inventory is updated rather than loosened to a subset test.
+        template, seven when Phase 38 grouped three recipient lists with it,
+        and eight since Phase 38.1 added the button that applies them -- which
+        is the kind of decision it is meant to surface, so the inventory is
+        updated rather than loosened to a subset test.
         """
 
         yob_fields = frappe.get_all(
@@ -530,7 +533,8 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
              self.REMINDER_TEMPLATE: "Link",
              self.REMINDER_RECIPIENTS: "Small Text",
              self.REMINDER_CC: "Small Text",
-             self.REMINDER_BCC: "Small Text"})
+             self.REMINDER_BCC: "Small Text",
+             self.REMINDER_SYNC: "Button"})
 
     # --------------------------------------------- payment reminder settings
 
@@ -565,7 +569,8 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
         """
 
         for fieldname in (self.REMINDER_TEMPLATE, self.REMINDER_RECIPIENTS,
-                          self.REMINDER_CC, self.REMINDER_BCC):
+                          self.REMINDER_CC, self.REMINDER_BCC,
+                          self.REMINDER_SYNC):
             with self.subTest(field=fieldname):
                 self.assertLess(self.order.index(self.REMINDER_SECTION),
                                 self.order.index(fieldname),
@@ -576,6 +581,15 @@ class CustomerStorefrontPanelFieldsCase(unittest.TestCase):
                         self.order.index(self.HTML),
                         "the reminder template has moved back below the "
                         "storefront users panel")
+
+        for fieldname in (self.REMINDER_RECIPIENTS, self.REMINDER_CC,
+                          self.REMINDER_BCC):
+            with self.subTest(field=fieldname):
+                self.assertLess(self.order.index(fieldname),
+                                self.order.index(self.REMINDER_SYNC),
+                                "the Update button must sit BELOW the lists it "
+                                "applies; an action above its own inputs reads "
+                                "as applying to something else")
 
     def test_the_reminder_section_is_anchored_on_the_tab_break_itself(self):
         """Not on `is_frozen`: a Section Break anchored on the tab's last field

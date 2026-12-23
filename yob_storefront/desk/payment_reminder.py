@@ -326,3 +326,74 @@ def get_reminder_policies():
 
     return frappe.get_all(rs.POLICY, filters={"enabled": 1},
                           fields=["name", "description"], order_by="name")
+
+
+# ---------------------------------------------------------------------------
+# Applying a Customer's recipient defaults to existing obligations (Phase 38.1)
+# ---------------------------------------------------------------------------
+
+
+def _assert_may_bulk_update(customer: str) -> str:
+    """Two permissions, because the action spans two DocTypes.
+
+    READ on the Customer, record-level: nothing on the customer master is
+    modified, so demanding write would require a strictly broader permission
+    than the task needs -- the same reasoning `desk.storefront_users` records.
+    Being record-level is what stops a User Permission restriction being
+    bypassed, so an operator limited to some customers cannot reach another's
+    configuration through this button.
+
+    WRITE on Payment Request, because that is what is actually changed. This is
+    the DocType-level gate; `apply_recipient_update` re-checks every individual
+    obligation, since a list condition and a document check must agree.
+    """
+
+    customer = (customer or "").strip()
+
+    if not customer:
+        frappe.throw(_("Customer is required."))
+
+    if not frappe.db.exists("Customer", customer):
+        frappe.throw(
+            _("Save the Customer before updating its Payment Requests."))
+
+    frappe.has_permission("Customer", "read", doc=customer, throw=True)
+    frappe.has_permission("Payment Request", "write", throw=True)
+
+    return customer
+
+
+@frappe.whitelist()
+def preview_recipient_update(customer=None):
+    """What the update WOULD do. Reads only; writes and sends nothing.
+
+    This is the confirmation an operator approves: how many obligations are
+    eligible, and the three lists that would be merged into them.
+    """
+
+    customer = _assert_may_bulk_update(customer)
+    plan = rs.plan_recipient_update(customer)
+
+    return {
+        "customer": plan["customer"],
+        "configured": plan["configured"],
+        "recipients": plan["defaults"]["to"],
+        "cc": plan["defaults"]["cc"],
+        "bcc": plan["defaults"]["bcc"],
+        "eligible": plan["eligible"],
+        "to_update": len(plan["changes"]),
+        "unchanged": plan["unchanged"],
+    }
+
+
+@frappe.whitelist()
+def apply_recipient_update(customer=None):
+    """Add the Customer's recipient lists to its open Payment Requests.
+
+    Re-plans server-side rather than acting on anything the dialog sent back:
+    the count an operator saw is information, never authority.
+    """
+
+    customer = _assert_may_bulk_update(customer)
+
+    return rs.apply_recipient_update(customer)
